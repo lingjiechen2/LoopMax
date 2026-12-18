@@ -483,9 +483,20 @@ class LoopMaxWorker(BaseSpecWorker):
             self.target.reset()
 
     def forward_batch_generation(self, batch, on_publish=None, pp_proxy_tensors=None):
-        if self.single_request:
-            return self._forward_single(batch, on_publish)
-        return self._forward_rounds(batch, on_publish)
+        # A batch of counter-snapshot requests only leaves every counter as it was (logging hygiene, Astra v5 B11).
+        reqs = getattr(batch, "reqs", None) or []
+        snapshot_only = bool(reqs) and all(r.rid.startswith(SNAPSHOT_RID_PREFIX) for r in reqs)
+        if snapshot_only:
+            saved = [(c, Counter(c)) for c in (ROUND_COUNTERS, SOLO_COUNTERS) if c is not None]
+        try:
+            if self.single_request:
+                return self._forward_single(batch, on_publish)
+            return self._forward_rounds(batch, on_publish)
+        finally:
+            if snapshot_only:
+                for c, old in saved:
+                    c.clear()
+                    c.update(old)
 
     # ---- one request: the device-driven window
     def _drop_pending(self):
