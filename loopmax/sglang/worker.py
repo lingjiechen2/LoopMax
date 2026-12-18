@@ -283,11 +283,11 @@ def report_scheduled_decode(original, reporter, can_run_cuda_graph, running_batc
     spec_num_correct_drafts, so that count is scaled for the call and restored unless the call consumed it.
     """
     scheduled = getattr(running_batch, "loopmax_scheduled_batch", running_batch)
-    if not sampling.enabled():
-        return original(reporter, can_run_cuda_graph, scheduled, num_generated_tokens)
     from sglang.srt.runtime_context import get_spec
 
     spec = get_spec()
+    if not sampling.enabled() or spec.speculative_algorithm != ALGORITHM:
+        return original(reporter, can_run_cuda_graph, scheduled, num_generated_tokens)
     per_round = (spec.speculative_num_draft_tokens - 1 if spec.speculative_num_draft_tokens
                  else spec.speculative_num_steps or 0)
     correct, forwards, proposed = (reporter.spec_num_correct_drafts, reporter.spec_num_forward_ct,
@@ -658,7 +658,7 @@ class LoopMaxWorker(BaseSpecWorker):
         """Copy the step's info row (INFO_* columns) with the error flag to a pinned host slot, without waiting.
 
         `window`: SoloSampling.verify's [emitted, accepted, proposals, terminal accepted]; None for a prefill or an
-        autoregressive step (no proposals). The flag is cleared after the copy, on the same stream.
+        autoregressive step (no proposals).
         """
         sm = self.target.stages.sampling
         if not hasattr(self, "_single_host"):
@@ -673,7 +673,7 @@ class LoopMaxWorker(BaseSpecWorker):
             row = torch.cat((window[1:2], window[3:4], window[2:3], window.new_full((1,), blocks),
                              (sm.terminal != 0).long(), sm.errors.long()))
         slot[0].copy_(row, non_blocking=True)
-        sm.errors.zero_()
+        # Never cleared (see RoundCache.publish): any device error stops the server at the next published step.
         return slot
 
     # ---- several requests: one round per scheduler step

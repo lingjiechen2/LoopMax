@@ -542,7 +542,7 @@ class RoundCache:
 
     def publish(self, info):
         """Copy a step's per-lane info [n, 5] and the error flag (worker.INFO columns) to a pinned host slot in one
-        contiguous transfer, without waiting; the flag is cleared after the copy, on the same stream."""
+        contiguous transfer, without waiting."""
         errors = self.runtime.sampling.errors
         n = info.shape[0]
         slot = self.host[self.host_turn]
@@ -552,7 +552,8 @@ class RoundCache:
         self.host_turn = (self.host_turn + 1) % len(self.host)
         packed = torch.cat((info.long(), errors.long().expand(n, 1)), 1)
         slot[:n].copy_(packed, non_blocking=True)
-        errors.zero_()
+        # The flag is never cleared: a device error stops the server at the next published step, including one set
+        # by a round whose result is discarded (a dropped fused round) or by an abandoned prefetch.
         return slot[:n]
 
     def prewarm(self):
