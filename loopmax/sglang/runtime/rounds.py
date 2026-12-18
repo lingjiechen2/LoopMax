@@ -267,7 +267,7 @@ class Round:
         s = self.sp.law(shallow_logits, self.row_lane[:n * BLOCK_WIDTH]).view(n, BLOCK_WIDTH, -1)
         count = (self.limit - 1).long() if level == 0 else self.count0 + BLOCK_WIDTH - 1
         uniforms = self.rng[:, level * sampling.BLOCK_UNIFORMS:(level + 1) * sampling.BLOCK_UNIFORMS]
-        v = sampling.gate(candidates, d, s, count, self.eos.long(), uniforms, self.sp, self.errors)
+        v = sampling.gate(candidates, d, s, count, self.eos.long(), uniforms, self.sp, self.errors, has)
         greedy = self.sp.greedy
         sampling.block_laws(d, s, v["shallow"], out=self.laws[level, :n])
         match = torch.where(greedy, g_match, v["matched"].int())
@@ -290,10 +290,10 @@ class Round:
             self.gap[level].copy_(BLOCK_WIDTH - keep)
         self.gated[level].copy_((usable & (match >= MIN_MATCH)).sum())
 
-    def _draft_sampled(self, level, anchors, pages, visible, committed):
+    def _draft_sampled(self, level, anchors, pages, visible, committed, active=None):
         logits = self.runtime.drafter.propose_blocks(anchors, pages, visible, committed, return_logits=True)
         uniforms = self.rng[:, level * sampling.BLOCK_UNIFORMS:level * sampling.BLOCK_UNIFORMS + BLOCK_WIDTH - 1]
-        return sampling.draft(logits, self.sp, uniforms, self.errors)
+        return sampling.draft(logits, self.sp, uniforms, self.errors, active)
 
     def _shallow_logits(self, batch, ids, carried, rows):
         """Logits of the first `rows` rows in the 256-row groups `project_rows` uses (same BF16 head shapes)."""
@@ -347,7 +347,7 @@ class Round:
         anchor = self.anchor[level - 1]
         with stage.active():
             if self.sampled:
-                candidates, d = self._draft_sampled(level, anchor, stage.pages, prefix, committed)
+                candidates, d = self._draft_sampled(level, anchor, stage.pages, prefix, committed, ok)
             else:
                 candidates = rt.drafter.propose_blocks(anchor, stage.pages, prefix, committed)
             block = stage.batch.input_ids.view(n, BLOCK_WIDTH)

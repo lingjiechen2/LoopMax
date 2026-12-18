@@ -93,6 +93,8 @@ def law(logits, temperature, top_k, top_p):
     softmax, top_k_renorm, top_p_renorm = _ops()
     # Per-row parameters go to FlashInfer as raw pointers: they must be dense (an expanded scalar is not).
     temperature, top_k, top_p = temperature.float().contiguous(), top_k.contiguous(), top_p.float().contiguous()
+    # Precondition (as in SGLang's sampler): logits / T finite and the filtered support non-empty, so every law row is
+    # finite and non-negative; the in-place masking below is then exactly torch.where(keep, probs, 0).
     probs = softmax(logits.float() / temperature[:, None])
     vocab = probs.shape[-1]
     # A disabled filter keeps every token (SGLang's unfiltered path samples the softmax itself); FlashInfer's fp32
@@ -155,21 +157,23 @@ def lane_rows(n, rows_per_lane, device):
 
 # ---- one block per lane -------------------------------------------------------------------------------------------
 
-def draft(logits, params, uniforms, errors=None):
+def draft(logits, params, uniforms, errors=None, active=None):
     """Candidates and their laws from the drafter's logits [n, c, V]; greedy lanes take the argmax.
 
-    uniforms [n, c]. Returns (candidates [n, c], d [n, c, V]). With `errors`, E_DRAW flags a sampled lane's bad draw.
+    uniforms [n, c]. Returns (candidates [n, c], d [n, c, V]). With `errors`, E_DRAW flags a sampled lane's bad draw;
+    `active` [n] (bool) limits the flags to lanes whose result is used (a parked lane's block is discarded).
     """
     n, c, vocab = logits.shape
     flat = logits.reshape(n * c, vocab)
     rows = lane_rows(n, c, logits.device)
     d = params.law(flat, rows)
-    sampled = draw(d, uniforms.reshape(-1), errors, ~params.greedy[rows]).view(n, c)
+    report = ~params.greedy if active is None else ~params.greedy & active
+    sampled = draw(d, uniforms.reshape(-1), errors, report[rows]).view(n, c)
     greedy = flat.argmax(-1).view(n, c)
     return torch.where(params.greedy[:, None], greedy, sampled), d.view(n, c, vocab)
 
 
-def gate(candidates, d, s, count, stops, uniforms, params, errors):
+def gate(candidates, d, s, count, stops, uniforms, params, errors, active=None):
     """The sampled gate of one block per lane (PLAN_v2 Sec. 1.1, PLAN_v3 Sec. D).
 
     candidates [n, 15]; d [n, 15, V]; s [n, 16, V] shallow laws (row j: law of block row j + 1, row 15 the bonus);
@@ -182,18 +186,20 @@ def gate(candidates, d, s, count, stops, uniforms, params, errors):
       extra     that token (0 where has_extra is false)
       stop      the block must not be extended
       shallow   [n, 15] bool: candidate rows whose law is s
-    Greedy lanes get values that are never used (callers select the greedy verdict).
+    Greedy lanes get values that are never used (callers select the greedy verdict). `active` [n] (bool) limits the
+    error flags to lanes whose verdict is used (a parked lane's values are discarded).
     """
     n = candidates.shape[0]
     device = candidates.device
     j = torch.arange(CANDIDATES, device=device)
     lanes = torch.arange(n, device=device)
     sampled = ~params.greedy
+    report = sampled if active is None else sampled & active
     valid = j < count[:, None]
     idx = candidates[..., None]
     d_c = d.gather(2, idx).squeeze(-1)
     s_c = s[:, :CANDIDATES].gather(2, idx).squeeze(-1)
-    flag(errors, sampled[:, None] & valid & ~(d_c > 0), E_PROPOSAL)
+    flag(errors, report[:, None] & valid & ~(d_c > 0), E_PROPOSAL)
     ratio = s_c / d_c
     stop_c = is_stop(candidates, stops) & valid
     gate_u = uniforms[:, U_GATE:U_GATE + MIN_MATCH]
@@ -216,8 +222,9 @@ def gate(candidates, d, s, count, stops, uniforms, params, errors):
     residual = (s[lanes, at] - d[lanes, at]).clamp_min(0)
     weights = torch.where(is_rejection[:, None], residual, s[:, CANDIDATES])
     use = has_extra & sampled
-    flag(errors, use & is_rejection & ~(residual.sum(-1) > 0), E_RESIDUAL)
-    extra = torch.where(use, draw(torch.where(use[:, None], weights, 1.0), uniforms[:, U_EXTRA], errors, use), 0)
+    flag(errors, use & report & is_rejection & ~(residual.sum(-1) > 0), E_RESIDUAL)
+    extra = torch.where(use, draw(torch.where(use[:, None], weights, 1.0), uniforms[:, U_EXTRA], errors, use & report),
+                        0)
     extra_stop = is_stop(extra[:, None], stops)[:, 0]
     stop = ~has_extra | extra_stop
     shallow = passed[:, None] & (j >= MIN_MATCH) & ((j < matched[:, None])
@@ -229,7 +236,8 @@ def block_laws(d, s, shallow, out=None):
     """Law rows of one block [n, 16, V]: row r is the law of block row r + 1 (row 15: the bonus law s_15).
 
     With `out` ([n, 16, V]) the rows are written in place without [n, 15, V] temporaries: d * (1 - m) + s * m with
-    m in {0, 1} is exactly torch.where(m, s, d) for finite laws.
+    m in {0, 1} is exactly torch.where(m, s, d) for finite laws (a NaN in the unselected law would propagate; law()'s
+    precondition excludes it).
     """
     if out is None:
         rows = torch.where(shallow[..., None], s[:, :CANDIDATES], d)
