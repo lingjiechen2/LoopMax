@@ -630,6 +630,14 @@ class LoopMaxWorker(BaseSpecWorker):
             drift = torch.cat(drift)
             sampling.restore_kv(pool, slots, saved)
             target.cache_length = committed
+            dump = os.environ.get("LOOPMAX_DEBUG_DUMP_LOGITS")
+            if dump:
+                # Real verification rows for the T1f law-parity test (first 4096 rows of the server).
+                rows_kept = self.__dict__.setdefault("_dumped", [])
+                if sum(r.shape[0] for r in rows_kept) < 4096:
+                    rows_kept.append(original.cpu())
+                    if sum(r.shape[0] for r in rows_kept) >= 4096 or len(rows_kept) % 20 == 0:
+                        torch.save(torch.cat(rows_kept)[:4096], dump)
             p = tuple(t.expand(emitted).contiguous() for t in (sm.temperature, sm.top_k, sm.top_p))
             law_a, law_b = sampling.law(original, *p), sampling.law(shadow, *p)
             expected = packet[1:1 + emitted]
