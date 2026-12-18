@@ -322,10 +322,23 @@ def report_acceptance(_, manager, meta_info, recv_obj, i):
         meta_info.pop("spec_accept_rate", None)
 
 
+# Server totals of the per-request counters, and the round counters of the live worker (both modes; logging only).
+REQUEST_TOTALS = Counter()
+ROUND_COUNTERS = None
+SNAPSHOT_RID_PREFIX = "loopmax-counters"
+
+
 def finish_request(req, tree_cache, *, checkpoint):
+    if req.finished() and req.rid.startswith(SNAPSHOT_RID_PREFIX):
+        # An explicit counter snapshot (a client sends this request before tearing the server down).
+        logger.info("loopmax_counters_snapshot %s", json.dumps(dict(
+            rid=req.rid, rounds=dict(ROUND_COUNTERS or {}), requests=dict(REQUEST_TOTALS))))
     stats = getattr(req, "loopmax_stats", None)
     if stats is None or not req.finished() or req.rid.startswith(HEALTH_CHECK_RID_PREFIX):
         return
+    if not req.rid.startswith(SNAPSHOT_RID_PREFIX):
+        REQUEST_TOTALS.update({k: v for k, v in stats.items() if isinstance(v, int)})
+        REQUEST_TOTALS["requests"] += 1
     logger.info("loopmax_generation_metrics %s",
                 json.dumps(dict(stats, rid=req.rid, output_tokens=len(req.output_ids_through_stop))))
     if getattr(req, "loopmax_rounds", None) is not None:
@@ -457,6 +470,8 @@ class LoopMaxWorker(BaseSpecWorker):
             self.prefill = SoloPrefill(self.packed)
         else:
             self.rounds = RoundCache(self.packed)
+            global ROUND_COUNTERS
+            ROUND_COUNTERS = self.rounds.counters
             self.rounds.prewarm()
 
     def clear_cache_pool(self):
@@ -576,7 +591,8 @@ class LoopMaxWorker(BaseSpecWorker):
                 accepted = matched + 1
                 seq_lens = seq_lens + accepted
                 packet = torch.cat((matched, ids))
-                stats.update(verification_rounds=1, verify_rows=width, blocks=blocks)
+                stats.update(verification_rounds=1, verify_rows=width, blocks=blocks,
+                             eager_full_stages=int(not replayed), prefetched_windows=int(pending))
         if on_publish is not None:
             on_publish(seq_lens)
         if packet is not None:
@@ -794,6 +810,7 @@ class LoopMaxWorker(BaseSpecWorker):
         seq_lens = batch.seq_lens
         accepted = proposals = stats = owners = info = None
         if batch.forward_mode.is_extend():
+            self.rounds.counters["prefill_steps"] += 1
             ids = anchors = self._prefill(batch)
             if isinstance(ids, tuple):
                 ids, info = ids

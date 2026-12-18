@@ -131,26 +131,30 @@ def enable_draw_debug(vocab, device):
 def draw(weights, uniforms, errors=None, active=None, site=0):
     """One categorical draw per row of nonnegative `weights` [m, V] (need not be normalised), by inverse CDF.
 
-    `uniforms` [m] lie in [0, 1). The CDF is built in exact integer arithmetic: each row is normalised in fp32, scaled to
-    2^40 and truncated to int64, so the cumulative sum is exact and monotone whatever order the GPU adds in (a
-    floating-point cumsum is not: CUDA's single-row scan was measured decreasing and rising across zero weights on a real
-    residual row, which let the search land on a zero-weight token). The threshold floor(u * total) < total, so the
-    first entry whose cumulative sum exceeds it has a positive integer weight, hence a positive weight. Each entry keeps
-    fp32 relative precision (as the former fp32 CDF did); entries below 2^-40 of the row mass are never drawn (at most
-    V * 2^-40 of the mass in all); the uniforms' resolution (2^-24 for fp32) is unchanged.
+    `uniforms` [m] lie in [0, 1). The CDF is integer: each row is scaled to a mass of about 2^40 and truncated to int64;
+    the int64 cumulative sum is exact and monotone whatever order the GPU adds in (a floating-point cumsum is not:
+    CUDA's single-row scan was measured decreasing and rising across zero weights on a real residual row, which let the
+    search land on a zero-weight token). Scaling: s1 = 2^min(-e, 100) with total = f * 2^e, f in [0.5, 1) (a power of
+    two, so w * s1 is exact, also for subnormal rows), then s2 = 2^40 / (total * s1) (finite, <= 2^89), one rounding
+    per entry as in the former fp32 CDF; scaling a row by a power of two does not change any integer weight. The
+    threshold is floor(k * mass / 2^24) with k = floor(u * 2^24), computed exactly in int64 (u's resolution is 2^-24 in
+    fp32), so 0 <= threshold < mass and the first entry whose cumulative sum exceeds it has a positive integer weight,
+    hence a positive weight. Entries below about 2^-40 of the row mass are never drawn (at most V * 2^-40 of the mass in
+    all). A row with a non-finite or zero total is flagged; its entries are zeroed before the integer conversion.
     With `errors`, bit E_DRAW is set if an `active` row (default: all) has no finite positive mass or the drawn entry
     has no weight.
     """
     w = weights.float()
     total = w.sum(-1, keepdim=True)
     good = (total > 0) & torch.isfinite(total)
-    # scale = 2^40 / total (clamped below fp32 overflow for rows of tiny mass), so every scaled entry is at most 2^40
-    # and the int64 row sum below 2^56; .long() truncates non-negative values (= floor). A bad row is flagged below and
-    # its index is clamped into range.
-    scale = (2.0 ** 40 / torch.where(good, total, 1.0)).clamp_(max=3.0e38)
-    cdf = (w * scale).long().cumsum_(-1)
+    _, e = torch.frexp(torch.where(good, total, 1.0))
+    s1 = torch.ldexp(torch.ones_like(total), (-e).clamp_(0, 100))
+    s2 = torch.where(good, 2.0 ** 40 / (torch.where(good, total, 1.0) * s1), 0.0)
+    scaled = (w * s1).mul_(s2).nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+    cdf = scaled.long().cumsum_(-1)  # entries <= ~2^40, sums < 2^56
     mass = cdf[:, -1:]
-    threshold = torch.minimum((uniforms[:, None].double() * mass.double()).floor_().long(), (mass - 1).clamp_min(0))
+    k = (uniforms[:, None].float() * 2.0 ** 24).long().clamp_(0, 2 ** 24 - 1)
+    threshold = k * (mass >> 24) + ((k * (mass & (2 ** 24 - 1))) >> 24)  # exact floor(k * mass / 2^24) < mass
     index = torch.searchsorted(cdf, threshold, right=True).clamp(max=weights.shape[-1] - 1)
     if errors is not None:
         ok = good.squeeze(-1) & (mass.squeeze(-1) > 0)
