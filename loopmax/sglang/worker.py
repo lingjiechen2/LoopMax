@@ -97,6 +97,8 @@ def _init_request(req):
     req.loopmax_block_probe = _block_probe(req)
     if not hasattr(req, "loopmax_stats"):
         req.loopmax_stats = Counter(accepted_tokens=0, proposed_tokens=0, verification_rounds=0)
+        if os.environ.get("LOOPMAX_ROUND_LOG", "0") == "1":   # opt-in: [tokens before, tokens emitted] per round
+            req.loopmax_rounds = []
 
 
 def _remaining(req, prefix, context_limit):
@@ -171,6 +173,8 @@ def _account(result, batch):
         # A stop inside the matched prefix emits drafts only. Otherwise the last emitted token
         # is the target's own.
         bonus.append(int(emitted > matched))
+        if getattr(req, "loopmax_rounds", None) is not None:
+            req.loopmax_rounds.append([len(req.output_ids), emitted])
         stats = req.loopmax_stats
         stats.update(result.loopmax_stats[i])
         stats["proposed_tokens"] += proposals[i]
@@ -237,6 +241,8 @@ def finish_request(req, tree_cache, *, checkpoint):
         return
     logger.info("loopmax_generation_metrics %s",
                 json.dumps(dict(stats, rid=req.rid, output_tokens=len(req.output_ids_through_stop))))
+    if getattr(req, "loopmax_rounds", None) is not None:
+        logger.info("loopmax_round_log %s", json.dumps(dict(rid=req.rid, rounds=req.loopmax_rounds), separators=(",", ":")))
     del req.loopmax_stats
 
 
