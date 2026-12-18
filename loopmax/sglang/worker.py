@@ -333,7 +333,11 @@ def finish_request(req, tree_cache, *, checkpoint):
     if req.finished() and req.rid.startswith(SNAPSHOT_RID_PREFIX):
         # An explicit counter snapshot (a client sends this request before tearing the server down).
         logger.info("loopmax_counters_snapshot %s", json.dumps(dict(
-            rid=req.rid, rounds=dict(ROUND_COUNTERS or {}), solo=dict(SOLO_COUNTERS), requests=dict(REQUEST_TOTALS))))
+            rid=req.rid, rounds=dict(ROUND_COUNTERS or {}), solo=dict(SOLO_COUNTERS), requests=dict(REQUEST_TOTALS),
+            # Allocator state of this process (PLAN_v3 J): current/peak allocated and reserved bytes (reserved includes
+            # the CUDA-graph pools and the sampling workspaces).
+            memory=dict(allocated=torch.cuda.memory_allocated(), peak_allocated=torch.cuda.max_memory_allocated(),
+                        reserved=torch.cuda.memory_reserved(), peak_reserved=torch.cuda.max_memory_reserved()))))
     stats = getattr(req, "loopmax_stats", None)
     if stats is None or not req.finished() or req.rid.startswith(HEALTH_CHECK_RID_PREFIX):
         return
