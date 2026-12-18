@@ -114,7 +114,21 @@ def flag(errors, bad, bit):
     errors.bitwise_or_(bad.any().to(torch.int32).reshape(1) * bit)
 
 
-def draw(weights, uniforms, errors=None, active=None):
+# LOOPMAX_DEBUG_DRAW: device record of the first failing draw (set by the worker; None = off). DRAW_DEBUG["rec"] [12]
+# float64: written, site, row, rows, total, finite, index, weight at index, threshold, uniform, positive entries, row
+# max; DRAW_DEBUG["row"] [V]: that row's weights.
+DRAW_DEBUG = None
+
+
+def enable_draw_debug(vocab, device):
+    """Allocate the LOOPMAX_DEBUG_DRAW record once (before any graph capture) when the variable is set."""
+    global DRAW_DEBUG
+    if os.environ.get("LOOPMAX_DEBUG_DRAW") and DRAW_DEBUG is None:
+        DRAW_DEBUG = dict(rec=torch.zeros(12, dtype=torch.float64, device=device),
+                          row=torch.zeros(vocab, dtype=torch.float32, device=device))
+
+
+def draw(weights, uniforms, errors=None, active=None, site=0):
     """One categorical draw per row of nonnegative `weights` [m, V] (need not be normalised), by inverse CDF.
 
     `uniforms` [m] lie in [0, 1). The threshold stays strictly below the row's own final cumulative sum, so the first
@@ -132,7 +146,24 @@ def draw(weights, uniforms, errors=None, active=None):
         if active is not None:
             ok = ok | ~active
         flag(errors, ~ok, E_DRAW)
+        if DRAW_DEBUG is not None:
+            _record_draw(weights, uniforms, ~ok, total, index, threshold, site)
     return index.squeeze(-1)
+
+
+def _record_draw(weights, uniforms, bad, total, index, threshold, site):
+    rec, row = DRAW_DEBUG["rec"], DRAW_DEBUG["row"]
+    j = bad.int().argmax()
+    w = weights[j].float()
+    first = bad.any() & (rec[0] == 0)
+    vals = torch.stack([torch.ones((), dtype=torch.float64, device=w.device),
+                        torch.full((), float(site), dtype=torch.float64, device=w.device), j.double(),
+                        torch.full((), float(weights.shape[0]), dtype=torch.float64, device=w.device),
+                        total[j, 0].double(), torch.isfinite(w).all().double(), index[j, 0].double(),
+                        w[index[j, 0]].double(), threshold[j, 0].double(), uniforms[j].double(),
+                        (w > 0).sum().double(), w.max().double()])
+    rec.copy_(torch.where(first, vals, rec))
+    row[:w.shape[0]].copy_(torch.where(first, w, row[:w.shape[0]]))
 
 
 def is_stop(tokens, stops):
@@ -168,7 +199,7 @@ def draft(logits, params, uniforms, errors=None, active=None):
     rows = lane_rows(n, c, logits.device)
     d = params.law(flat, rows)
     report = ~params.greedy if active is None else ~params.greedy & active
-    sampled = draw(d, uniforms.reshape(-1), errors, report[rows]).view(n, c)
+    sampled = draw(d, uniforms.reshape(-1), errors, report[rows], site=1).view(n, c)
     greedy = flat.argmax(-1).view(n, c)
     return torch.where(params.greedy[:, None], greedy, sampled), d.view(n, c, vocab)
 
@@ -223,7 +254,8 @@ def gate(candidates, d, s, count, stops, uniforms, params, errors, active=None):
     weights = torch.where(is_rejection[:, None], residual, s[:, CANDIDATES])
     use = has_extra & sampled
     flag(errors, use & report & is_rejection & ~(residual.sum(-1) > 0), E_RESIDUAL)
-    extra = torch.where(use, draw(torch.where(use[:, None], weights, 1.0), uniforms[:, U_EXTRA], errors, use & report),
+    extra = torch.where(use, draw(torch.where(use[:, None], weights, 1.0), uniforms[:, U_EXTRA], errors, use & report,
+                                  site=2),
                         0)
     extra_stop = is_stop(extra[:, None], stops)[:, 0]
     stop = ~has_extra | extra_stop
@@ -339,7 +371,7 @@ def verify(chain, row_logits, total_rows, row_lane, params, law_rows, uniforms, 
     law_at = law_rows[chain.laws[lanes, count.clamp(max=width - 1)].clamp(min=0)]
     weights = torch.where(rejected_somewhere[:, None], (final_p - law_at).clamp_min(0), final_p)
     need = ~greedy & ~terminal
-    sampled = draw(torch.where(need[:, None], weights, 1.0), uniforms[:, width], errors, need)
+    sampled = draw(torch.where(need[:, None], weights, 1.0), uniforms[:, width], errors, need, site=3)
     final = torch.where(greedy, final_argmax, sampled)
     emitted = torch.where(terminal, length, count + 1)
     out = torch.cat((tokens, tokens.new_zeros((n, 1))), 1)

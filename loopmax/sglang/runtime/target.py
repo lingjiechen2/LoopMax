@@ -130,6 +130,7 @@ class SoloSampling:
         # Law rows 1..CAP of the window (row CAP + 16 at most is written by a sampled window's last block), and a
         # last row that absorbs the block writes of greedy windows, which are uncapped and never read their laws.
         self.laws = torch.zeros((self.CAP + BLOCK_WIDTH + 2, vocab), dtype=torch.float32, device=device)
+        sampling.enable_draw_debug(vocab, device)
         self.dump_row = self.CAP + BLOCK_WIDTH + 1
         self.rng = torch.zeros((self.ROWS, sampling.BLOCK_UNIFORMS), device=device)
         self.cursor = torch.zeros(1, dtype=torch.long, device=device)
@@ -175,7 +176,7 @@ class SoloSampling:
             return logits[-1:].argmax(dim=-1)
         self.rng_one.uniform_()
         probs = sampling.law(logits[-1:], self.temperature, self.top_k, self.top_p)
-        return sampling.draw(probs, self.rng_one, self.errors)
+        return sampling.draw(probs, self.rng_one, self.errors, site=4)
 
     def law_rows(self, offset, greedy):
         """Law rows of block rows 1..16 at window `offset`; greedy windows write the absorbing row instead."""

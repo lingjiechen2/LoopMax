@@ -516,6 +516,7 @@ class RoundCache:
             # Shared by every round: the proposal laws of each level's blocks, the error flag, and pinned host
             # slots for each round's accounting (copied with the result SGLang copies anyway).
             vocab = rt.target.model.config.vocab_size
+            sampling.enable_draw_debug(vocab, rt.device)
             rt.sampling = types.SimpleNamespace(
                 laws=torch.zeros((self.depth, self.cap, BLOCK_WIDTH, vocab), dtype=torch.float32, device=rt.device),
                 errors=torch.zeros(1, dtype=torch.int32, device=rt.device),

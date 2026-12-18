@@ -113,7 +113,7 @@ def _sample_rows(rt, logits, params, errors):
     top_k = rt._tensor([p[1] for p in params])
     probs = sampling.law(logits, values[0], top_k, values[1])
     greedy = top_k == 1
-    drawn = sampling.draw(probs, torch.rand(len(params), device=logits.device), errors, ~greedy)
+    drawn = sampling.draw(probs, torch.rand(len(params), device=logits.device), errors, ~greedy, site=5)
     return torch.where(greedy, logits.argmax(-1), drawn)
 
 
@@ -125,6 +125,15 @@ INFO = 6
 def _check_info(info):
     """Raise on a device sampling error of a step (the info rows are on the host)."""
     if info and info[0][INFO_ERRORS]:
+        if sampling.DRAW_DEBUG is not None:
+            torch.cuda.synchronize()
+            rec = sampling.DRAW_DEBUG["rec"].tolist()
+            logger.error("loopmax_draw_debug site=%d row=%d rows=%d total=%r finite=%d index=%d weight=%r threshold=%r "
+                         "u=%r positive=%d max=%r", *(int(x) if k in (1, 2, 3, 5, 6, 10) else x
+                                                       for k, x in enumerate(rec) if k > 0))
+            path = os.environ["LOOPMAX_DEBUG_DRAW"]
+            torch.save(dict(rec=sampling.DRAW_DEBUG["rec"].cpu(), row=sampling.DRAW_DEBUG["row"].cpu()), path)
+            logger.error("loopmax_draw_debug row saved to %s", path)
         raise RuntimeError(f"LOOPMAX sampling failed on the device (error flags {info[0][INFO_ERRORS]:#x})")
 
 
