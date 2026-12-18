@@ -91,11 +91,17 @@ def law(logits, temperature, top_k, top_p):
     `top_k` >= V and `top_p` == 1 disable a filter (both are still executed). Greedy rows get a valid but unused law.
     """
     softmax, top_k_renorm, top_p_renorm = _ops()
+    # Per-row parameters go to FlashInfer as raw pointers: they must be dense (an expanded scalar is not).
+    temperature, top_k, top_p = temperature.float().contiguous(), top_k.contiguous(), top_p.float().contiguous()
     probs = softmax(logits.float() / temperature[:, None])
     vocab = probs.shape[-1]
     by_k = top_k_renorm(probs, top_k.clamp(max=vocab).to(torch.int32))
-    by_p = top_p_renorm(probs, top_p.float())
-    joint = torch.where((by_k > 0) & (by_p > 0), probs, 0)
+    by_p = top_p_renorm(probs, top_p)
+    # A disabled filter keeps every token (SGLang's unfiltered path samples the softmax itself); FlashInfer's fp32
+    # top-p search at p = 1 can drop tiny positive entries, so its mask is bypassed on disabled rows.
+    keep_k = (top_k[:, None] >= vocab) | (by_k > 0)
+    keep_p = (top_p[:, None] >= 1) | (by_p > 0)
+    joint = torch.where(keep_k & keep_p, probs, 0)
     return joint / joint.sum(-1, keepdim=True)
 
 
@@ -146,15 +152,16 @@ def lane_rows(n, rows_per_lane, device):
 
 # ---- one block per lane -------------------------------------------------------------------------------------------
 
-def draft(logits, params, uniforms):
+def draft(logits, params, uniforms, errors=None):
     """Candidates and their laws from the drafter's logits [n, c, V]; greedy lanes take the argmax.
 
-    uniforms [n, c]. Returns (candidates [n, c], d [n, c, V]).
+    uniforms [n, c]. Returns (candidates [n, c], d [n, c, V]). With `errors`, E_DRAW flags a sampled lane's bad draw.
     """
     n, c, vocab = logits.shape
     flat = logits.reshape(n * c, vocab)
-    d = params.law(flat, lane_rows(n, c, logits.device))
-    sampled = draw(d, uniforms.reshape(-1)).view(n, c)
+    rows = lane_rows(n, c, logits.device)
+    d = params.law(flat, rows)
+    sampled = draw(d, uniforms.reshape(-1), errors, ~params.greedy[rows]).view(n, c)
     greedy = flat.argmax(-1).view(n, c)
     return torch.where(params.greedy[:, None], greedy, sampled), d.view(n, c, vocab)
 
@@ -375,18 +382,22 @@ def round_blocks_entered(levels, starts, accepted):
 def solo_chain(ids, width, end, terminal, extra):
     """The single request's proposals: window rows 1..end, the last one replaced by `extra` when terminal.
 
-    ids: staged window IDs; width: rows of the full-depth stage (a Python int); end, terminal, extra: one-element device
-    tensors written by the window's last block. Window row r's law is law row r; deep row r predicts window row r + 1.
+    ids: staged window IDs [L >= width] (or [n, L] for n windows of the same width); width: rows of the full-depth stage
+    (a Python int); end, terminal, extra: [n] device tensors written by each window's last block. Window row r's law is
+    law row r; deep row r predicts window row r + 1. A terminal extra after a full last block is window row `width`,
+    past the staged rows: `end` can be `width`, so there are `width` proposal slots (the last one only ever holds it).
     """
     device = ids.device
-    span = width - 1
-    r = torch.arange(span, device=device)
-    length = end.long().clamp(max=span)
-    tokens = ids[1:width][None, :].long()
+    if ids.dim() == 1:
+        ids = ids[None]
+    r = torch.arange(width, device=device)
+    length = end.long().clamp(max=width)
+    staged = ids[:, 1:width].long()
+    tokens = torch.cat((staged, staged.new_zeros((staged.shape[0], 1))), 1)
     tokens = torch.where((r[None, :] == length[:, None] - 1) & (terminal[:, None] != 0), extra.long()[:, None], tokens)
     tokens = torch.where(r[None, :] < length[:, None], tokens, 0)
     bonus = torch.where(terminal != 0, torch.full_like(length, -1), length)
-    return Chain(tokens, length, r[None, :], 1 + r[None, :], bonus)
+    return Chain(tokens, length, r[None, :].expand_as(tokens), 1 + r[None, :].expand_as(tokens), bonus)
 
 
 def save_kv(pool, slots):

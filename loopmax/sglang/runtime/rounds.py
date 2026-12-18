@@ -16,6 +16,7 @@ The host reads one integer between two graphs: how many lanes are at the gate.
 """
 
 from collections import Counter
+import atexit
 import json
 import logging
 import os
@@ -283,7 +284,7 @@ class Round:
     def _draft_sampled(self, level, anchors, pages, visible, committed):
         logits = self.runtime.drafter.propose_blocks(anchors, pages, visible, committed, return_logits=True)
         uniforms = self.rng[:, level * sampling.BLOCK_UNIFORMS:level * sampling.BLOCK_UNIFORMS + BLOCK_WIDTH - 1]
-        return sampling.draft(logits, self.sp, uniforms)
+        return sampling.draft(logits, self.sp, uniforms, self.errors)
 
     def _shallow_logits(self, batch, ids, carried, rows):
         """Logits of the first `rows` rows in the 256-row groups `project_rows` uses (same BF16 head shapes)."""
@@ -369,7 +370,7 @@ class Round:
             out = (*out, self.limit - 1)
             tail = ()
             if self.sampled:
-                out, info = self._select(out, sampled)
+                out, info = self._select(out, sampled, torch.ones_like(self.limit))
                 tail = (info,)
             if slab:
                 return (*out, slab.first_tokens(rt, first, hidden, n), *tail)
@@ -414,8 +415,8 @@ class Round:
             out = out[:5]
             tail = ()
             if self.sampled:
-                out, info = self._select(out, sampled)
                 used = torch.where(self.sp.greedy, used, sampled["used"].to(used.dtype))
+                out, info = self._select(out, sampled, used)
                 tail = (info,)
             adopt_chain(rt.table, self.rows, self.visible, self.match, used, depth)
             if slab:
@@ -462,19 +463,21 @@ class Round:
             output=out[:, :width], accepted=emitted, anchors=out.gather(1, (emitted - 1)[:, None]).squeeze(1),
             next_lengths=self.visible + emitted, proposals=chain.length,
             used=sampling.round_blocks_entered(levels, starts, count), count=count,
-            final_draft=(chain.bonus < 0) & (count == chain.length))
+            final_draft=(chain.bonus < 0) & (count == chain.length), terminal=chain.bonus < 0)
         return result, predictions
 
-    def _select(self, greedy, sampled):
+    def _select(self, greedy, sampled, used):
         """Per lane: the greedy path's results for greedy lanes, the sampled ones otherwise; and the accounting info
-        [n, 3]: accepted proposals, whether the last emitted token is one, proposals."""
+        [n, 5]: accepted proposals, whether the last emitted token is one, proposals, blocks entered, whether the
+        chain ended with a terminal proposal."""
         g = self.sp.greedy
         output, accepted, anchors, next_lengths, caps = greedy
         output = torch.where(g[:, None], output, sampled["output"].to(output.dtype))
         accepted_s = sampled["accepted"].to(accepted.dtype)
         info = torch.stack((torch.where(g, accepted.long() - 1, sampled["count"]),
                             (sampled["final_draft"] & ~g).long(),
-                            torch.where(g, caps.long(), sampled["proposals"])), 1)
+                            torch.where(g, caps.long(), sampled["proposals"]),
+                            used.long(), (sampled["terminal"] & ~g).long()), 1)
         accepted = torch.where(g, accepted, accepted_s)
         anchors = torch.where(g, anchors, sampled["anchors"].to(anchors.dtype))
         next_lengths = torch.where(g, next_lengths, sampled["next_lengths"].to(next_lengths.dtype))
@@ -506,8 +509,9 @@ class RoundCache:
             rt.sampling = types.SimpleNamespace(
                 laws=torch.zeros((self.depth, self.cap, BLOCK_WIDTH, vocab), dtype=torch.float32, device=rt.device),
                 errors=torch.zeros(1, dtype=torch.int32, device=rt.device))
-            self.host = [torch.zeros((self.cap, 4), dtype=torch.long, pin_memory=True) for _ in range(4)]
+            self.host = [torch.zeros((max(self.cap, 64), 6), dtype=torch.long, pin_memory=True) for _ in range(4)]
             self.host_turn = 0
+            atexit.register(lambda: logger.info("loopmax_counters_final %s", json.dumps(dict(self.counters))))
 
     def _size(self, lanes):
         return min(self.cap, next((size for size in LANES if size >= lanes), lanes))
@@ -537,13 +541,18 @@ class RoundCache:
         return entry
 
     def publish(self, info):
-        """Copy a round's accounting [n, 3] and the error flag to a pinned host slot, without waiting."""
-        slot = self.host[self.host_turn]
-        self.host_turn = (self.host_turn + 1) % len(self.host)
+        """Copy a step's per-lane info [n, 5] and the error flag (worker.INFO columns) to a pinned host slot in one
+        contiguous transfer, without waiting; the flag is cleared after the copy, on the same stream."""
+        errors = self.runtime.sampling.errors
         n = info.shape[0]
-        slot[:n, :3].copy_(info, non_blocking=True)
-        slot[:1, 3].copy_(self.runtime.sampling.errors, non_blocking=True)
-        self.runtime.sampling.errors.zero_()  # ordered after the copy on this stream
+        slot = self.host[self.host_turn]
+        if n > slot.shape[0]:
+            self.host = [torch.zeros((n, 6), dtype=torch.long, pin_memory=True) for _ in range(4)]
+            slot = self.host[self.host_turn]
+        self.host_turn = (self.host_turn + 1) % len(self.host)
+        packed = torch.cat((info.long(), errors.long().expand(n, 1)), 1)
+        slot[:n].copy_(packed, non_blocking=True)
+        errors.zero_()
         return slot[:n]
 
     def prewarm(self):

@@ -127,7 +127,10 @@ class SoloSampling:
         self.greedy = torch.ones(1, dtype=torch.bool, device=device)
         self.params = sampling.Params(self.temperature, self.top_k, self.top_p, self.greedy)
         self.stops = torch.full((1, 32), -1, dtype=torch.long, device=device)
-        self.laws = torch.zeros((self.CAP + BLOCK_WIDTH + 1, vocab), dtype=torch.float32, device=device)
+        # Law rows 1..CAP of the window (row CAP + 16 at most is written by a sampled window's last block), and a
+        # last row that absorbs the block writes of greedy windows, which are uncapped and never read their laws.
+        self.laws = torch.zeros((self.CAP + BLOCK_WIDTH + 2, vocab), dtype=torch.float32, device=device)
+        self.dump_row = self.CAP + BLOCK_WIDTH + 1
         self.rng = torch.zeros((self.ROWS, sampling.BLOCK_UNIFORMS), device=device)
         self.cursor = torch.zeros(1, dtype=torch.long, device=device)
         self.rng_verify = torch.zeros((1, self.CAP + 1), device=device)
@@ -144,7 +147,7 @@ class SoloSampling:
         self.check = os.environ.get("LOOPMAX_CHECK") == "1"
         if self.check:
             self.check_logits = torch.zeros((self.CAP, vocab), device=device)
-            self.check_rows = torch.zeros(self.CAP + 1, dtype=torch.long, device=device)
+            self.check_rows = torch.zeros(self.CAP, dtype=torch.long, device=device)
         self.is_greedy = True
 
     @torch.inference_mode()
@@ -174,6 +177,11 @@ class SoloSampling:
         probs = sampling.law(logits[-1:], self.temperature, self.top_k, self.top_p)
         return sampling.draw(probs, self.rng_one, self.errors)
 
+    def law_rows(self, offset, greedy):
+        """Law rows of block rows 1..16 at window `offset`; greedy windows write the absorbing row instead."""
+        rows = (offset + 1 + torch.arange(BLOCK_WIDTH, device=self.laws.device)).clamp(max=self.dump_row - 1)
+        return torch.where(greedy, self.dump_row, rows)
+
     def before_verify(self):
         self.rng_verify.uniform_()
 
@@ -193,15 +201,24 @@ class SoloSampling:
         Returns (packet [1 + width]: emitted - 1, then the emitted tokens; info [4]: emitted, accepted proposals,
         proposals, whether the last emitted token is an accepted terminal extra).
         """
+        if width > self.CAP:
+            # Only greedy windows are this wide (a sampled request's budget is at most CAP): the original greedy
+            # verification, none of the sampled buffers.
+            predictions = logits[:width].argmax(dim=-1)
+            matched = (ids[1:width] == predictions[:-1]).long().cumprod(0).sum().reshape(1)
+            packet = torch.cat((matched, predictions))
+            info = torch.cat((matched + 1, matched, matched.new_full((1,), width - 1), torch.zeros_like(matched)))
+            return packet, info
         chain = sampling.solo_chain(ids, width, self.end, self.terminal, self.extra)
         out, emitted, count, _ = sampling.verify(
             chain, lambda lo, hi: logits[lo:hi], width, self.lane[:width], self.params, self.laws,
             self.rng_verify, self.errors)
         if self.check:
+            # Deep row behind each emitted token: the row testing proposal j for j < count, then the row of the final
+            # (correction or bonus) token; all `width` rows when a terminal window accepted every proposal.
             self.check_logits[:width].copy_(logits)
-            final = torch.where(count < chain.length, chain.rows[0, count.clamp(max=width - 2)], chain.bonus)
-            rows = torch.cat((chain.rows[0], chain.rows[0, :1]))
-            rows = torch.where(torch.arange(width, device=rows.device) == count, final, rows)
+            final = torch.where(count < chain.length, chain.rows[0, count.clamp(max=width - 1)], chain.bonus)
+            rows = torch.where(torch.arange(width, device=logits.device) == count, final, chain.rows[0])
             self.check_rows[:width].copy_(rows)
         packet = torch.cat(((emitted - 1), out[0, :width]))
         terminal = (chain.bonus < 0) & (count == chain.length)

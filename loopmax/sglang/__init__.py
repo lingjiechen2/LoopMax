@@ -116,6 +116,8 @@ def register():
          HookType.AROUND, worker.resolve_windows),
         ("managers.scheduler_components.batch_result_processor.SchedulerBatchResultProcessor.process_batch_result_decode",
          HookType.AROUND, worker.process_ready_windows),
+        ("managers.scheduler_components.batch_result_processor.SchedulerBatchResultProcessor.process_batch_result_prefill",
+         HookType.AROUND, worker.check_prefill_errors),
         ("managers.scheduler_components.metrics_reporter.SchedulerMetricsReporter.report_decode_stats",
          HookType.AROUND, worker.report_scheduled_decode),
         ("managers.tokenizer_manager.TokenizerManager._calculate_spec_decoding_metrics",

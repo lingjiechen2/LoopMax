@@ -85,7 +85,7 @@ def validate_request(request, manager, *args, **kwargs):
         unsupported.append("repetition penalty or beam search")
     if sp.n != 1:
         unsupported.append("multiple completions per request")
-    if getattr(sp, "sampling_seed", None) is not None:
+    if sampling.enabled() and getattr(sp, "sampling_seed", None) is not None:
         unsupported.append("sampling_seed")
     if unsupported:
         raise ValueError("LOOPMAX does not support " + ", ".join(unsupported))

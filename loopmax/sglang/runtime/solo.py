@@ -158,7 +158,7 @@ class BlockGraphs:
         drafter, sm = self.drafter, self.sampling
         logits = drafter._forward(BLOCK_WIDTH - 1)
         row = sm.block_row()
-        candidates, d = sampling.draft(logits[None], sm.params, row[:, :BLOCK_WIDTH - 1])
+        candidates, d = sampling.draft(logits[None], sm.params, row[:, :BLOCK_WIDTH - 1], sm.errors)
         candidates = candidates[0]
         ids = verifier.batch.input_ids
         ids[:1].copy_(drafter.ids[:1])
@@ -175,8 +175,7 @@ class BlockGraphs:
                                (v["stop"] | ~passed).long()), 1).int()[0]
         packet.copy_(torch.where(sm.greedy, packet, sampled))
         offset = self.offset.long()
-        rows = (offset + 1 + self.rows16).clamp(max=sm.laws.shape[0] - 1)
-        sm.laws.index_copy_(0, rows, sampling.block_laws(d, s, v["shallow"])[0])
+        sm.laws.index_copy_(0, sm.law_rows(offset, sm.greedy), sampling.block_laws(d, s, v["shallow"])[0])
         # The window's verification ends with this block unless another one follows and overwrites these.
         extra = v["has_extra"] & ~sm.greedy
         end = torch.where(extra, offset + matched + 1,
@@ -367,9 +366,10 @@ class DeviceWindow:
             candidates = drafter.ids[:0]
             if count:
                 logits = drafter.propose_tail(anchor, count, prefix, logits=True)
-                candidates, d = sampling.draft(logits[None], sm.params, row[:, :count])
+                candidates, d = sampling.draft(logits[None], sm.params, row[:, :count], sm.errors)
                 candidates = candidates[0]
-                sm.laws[offset + 1:offset + 1 + count].copy_(d[0])
+                if not sm.is_greedy:  # a greedy window is uncapped and never reads its laws
+                    sm.laws[offset + 1:offset + 1 + count].copy_(d[0])
             sm.end.fill_(offset + count)
             sm.terminal.zero_()
         stages.shallow(anchor, candidates, offset, project=False)

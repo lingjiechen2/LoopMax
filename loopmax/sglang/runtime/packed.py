@@ -268,14 +268,15 @@ class PackedRuntime:
         """`decode` with sampling: one RAW block per request (d-law candidates, rejection-sampled at full depth).
 
         `params` lists each request's normalised (temperature, top_k, top_p). Returns decode's results and the
-        accounting [requests, 3] (accepted proposals, last emitted token is a proposal (never), proposals).
+        accounting [requests, 5] (accepted proposals, last emitted token is a proposal (never), proposals, blocks,
+        terminal proposal (never)).
         """
         count = len(prefixes)
         anchors = batch.spec_info.bonus_tokens.reshape(count).long()
         live = [i for i in range(count) if remaining[i] > 0]
         stats = [Counter() for _ in range(count)]
         proposals = [0] * count
-        info = torch.zeros((count, 3), dtype=torch.long, device=self.device)
+        info = torch.zeros((count, 5), dtype=torch.long, device=self.device)
         if not live:
             return anchors[:, None], torch.ones_like(batch.seq_lens), anchors, batch.seq_lens, proposals, stats, info
         widths = [min(BLOCK_WIDTH, remaining[i]) if prefixes[i] + BLOCK_WIDTH <= self.context else 1 for i in live]
@@ -299,7 +300,7 @@ class PackedRuntime:
             slots = self.table[rows[index], :max(visible[j] for j in drafting)]
             logits = self.drafter.propose_blocks(tokens[index, 0], slots, lengths, lengths, return_logits=True)
             sub = sampling.Params(sp.temperature[index], sp.top_k[index], sp.top_p[index], sp.greedy[index])
-            candidates, d = sampling.draft(logits, sub, uniforms[index, :BLOCK_WIDTH - 1])
+            candidates, d = sampling.draft(logits, sub, uniforms[index, :BLOCK_WIDTH - 1], self.sampling.errors)
             tokens[index, 1:] = candidates
             laws[index, :BLOCK_WIDTH - 1] = d
         ids = torch.cat([tokens[j, :width] for j, width in enumerate(widths)])
@@ -330,6 +331,7 @@ class PackedRuntime:
         next_anchors[index_live] = out.gather(1, (emitted - 1)[:, None]).squeeze(1)
         info[index_live, 0] = accepted
         info[index_live, 2] = length
+        info[index_live, 3] = 1
         for i, width in zip(live, widths, strict=True):
             proposals[i] = width - 1
             stats[i].update(verification_rounds=1, verify_rows=width, blocks=1, eager_rounds=1)
