@@ -97,6 +97,8 @@ def law(logits, temperature, top_k, top_p):
     # finite and non-negative; the in-place masking below is then exactly torch.where(keep, probs, 0).
     probs = softmax(logits.float() / temperature[:, None])
     vocab = probs.shape[-1]
+    if LAW_PROBE is not None and not torch.cuda.is_current_stream_capturing():
+        _probe_law(probs)
     # A disabled filter keeps every token (SGLang's unfiltered path samples the softmax itself); FlashInfer's fp32
     # top-p search at p = 1 can drop tiny positive entries, so its mask is bypassed on disabled rows.
     # (One filter output alive at a time and in-place masking: these rows are [rows, V] fp32 inside CUDA graphs.)
@@ -108,6 +110,27 @@ def law(logits, temperature, top_k, top_p):
     del keep_p
     probs.mul_(keep)  # probs are finite and >= 0: x * 1 = x, x * 0 = 0, as torch.where(keep, probs, 0)
     return probs.div_(probs.sum(-1, keepdim=True))
+
+
+# LOOPMAX_DEBUG_LAWPROBE="a,b" (development only; synchronising, never during capture): log every law row whose two most
+# probable tokens are a and b (either order), with their unfiltered probabilities and the calling functions. Run with
+# LOOPMAX_DEBUG_EAGER_DECODE=1 so that decode rounds execute eagerly (the same kernels as the graphs).
+LAW_PROBE = tuple(int(x) for x in os.environ["LOOPMAX_DEBUG_LAWPROBE"].split(",")) if os.environ.get("LOOPMAX_DEBUG_LAWPROBE") else None
+
+
+def _probe_law(probs):
+    import logging
+    import sys
+    top = probs.topk(2, dim=-1)
+    hit = ((top.indices[:, 0] == LAW_PROBE[0]) & (top.indices[:, 1] == LAW_PROBE[1])) | \
+          ((top.indices[:, 0] == LAW_PROBE[1]) & (top.indices[:, 1] == LAW_PROBE[0]))
+    rows = hit.nonzero().flatten().tolist()
+    if rows:
+        callers = "<".join(sys._getframe(k).f_code.co_name for k in range(2, 6))
+        for r in rows:
+            logging.getLogger(__name__).info(
+                "loopmax_law_probe row=%d rows=%d callers=%s top=%s p=%s", r, probs.shape[0], callers,
+                top.indices[r].tolist(), [f"{x:.6f}" for x in top.values[r].tolist()])
 
 
 def flag(errors, bad, bit):
