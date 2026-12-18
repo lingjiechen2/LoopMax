@@ -152,16 +152,20 @@ def draw(weights, uniforms, errors=None, active=None, site=0):
 
 
 def _record_draw(weights, uniforms, bad, total, index, threshold, site):
+    """Device-only (graph-safe: no host reads; rows are selected with index_select)."""
     rec, row = DRAW_DEBUG["rec"], DRAW_DEBUG["row"]
-    j = bad.int().argmax()
-    w = weights[j].float()
-    first = bad.any() & (rec[0] == 0)
-    vals = torch.stack([torch.ones((), dtype=torch.float64, device=w.device),
-                        torch.full((), float(site), dtype=torch.float64, device=w.device), j.double(),
-                        torch.full((), float(weights.shape[0]), dtype=torch.float64, device=w.device),
-                        total[j, 0].double(), torch.isfinite(w).all().double(), index[j, 0].double(),
-                        w[index[j, 0]].double(), threshold[j, 0].double(), uniforms[j].double(),
+    j = bad.int().argmax().view(1)
+    w = weights.index_select(0, j)[0].float()
+    pick = (lambda t: t.reshape(t.shape[0], -1).index_select(0, j).reshape(-1)[0].double())  # noqa: E731
+    at = index.reshape(index.shape[0], -1).index_select(0, j).reshape(1)
+    dev = w.device
+    vals = torch.stack([torch.ones((), dtype=torch.float64, device=dev),
+                        torch.full((), float(site), dtype=torch.float64, device=dev), j[0].double(),
+                        torch.full((), float(weights.shape[0]), dtype=torch.float64, device=dev),
+                        pick(total), torch.isfinite(w).all().double(), at[0].double(),
+                        w.gather(0, at)[0].double(), pick(threshold), pick(uniforms),
                         (w > 0).sum().double(), w.max().double()])
+    first = bad.any() & (rec[0] == 0)
     rec.copy_(torch.where(first, vals, rec))
     row[:w.shape[0]].copy_(torch.where(first, w, row[:w.shape[0]]))
 
