@@ -637,6 +637,7 @@ class LoopMaxWorker(BaseSpecWorker):
             stats["check_rows"] += emitted
             stats["check_support_changes"] += int(((law_a > 0) != (law_b > 0)).sum())
             stats["check_zero_probability_tokens"] += int((law_b.gather(1, expected[:, None]) <= 0).sum())
+            stats["check_zero_probability_original"] += int((law_a.gather(1, expected[:, None]) <= 0).sum())
             peaks = self.__dict__.setdefault("_check_peaks", Counter())
             for key, value in (("max_logit_diff", float((original - shadow).abs().max())),
                                ("kv_rel_err_max", float(drift.max())), ("kv_rel_err_median", float(drift.median()))):

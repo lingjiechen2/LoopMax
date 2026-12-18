@@ -734,7 +734,18 @@ def _shadow_sampled_rows(self, entry, params, packed, tokens, final, expected, l
     diff = (original - shadow).abs().amax(-1)
     support = ((law_a > 0) != (law_b > 0)).sum(-1)
     positive = law_b.gather(1, expected[:, None]).squeeze(1) > 0
+    original_p = law_a.gather(1, expected[:, None]).squeeze(1)
     m = sampled
+    # A zero under the recomputed law with a positive probability under the verifying row's own law is a numerical
+    # support change (the recomputation's BF16 logits differ); zero under the verifying row's law would be a bug.
+    c["shadow_zero_probability_original"] += int((m & (original_p <= 0)).sum())
+    for row in (m & ~positive).nonzero().flatten().tolist()[:4]:
+        token = int(expected[row])
+        logger.info("loopmax_shadow_zero_prob row=%d token=%d p_verify=%.3e p_shadow=0 logit_verify=%.4f "
+                    "logit_shadow=%.4f rank_verify=%d support_verify=%d support_shadow=%d top_p=%.3f", row, token,
+                    float(original_p[row]), float(original[row, token]), float(shadow[row, token]),
+                    int((original[row] > original[row, token]).sum()), int((law_a[row] > 0).sum()),
+                    int((law_b[row] > 0).sum()), float(top_p[row]))
     c["shadow_sampled_rows"] += int(m.sum())
     c["shadow_support_changes"] += int(support[m].sum())
     c["shadow_rows_with_support_change"] += int((support[m] > 0).sum())
@@ -742,8 +753,9 @@ def _shadow_sampled_rows(self, entry, params, packed, tokens, final, expected, l
     self.max_logit_diff = max(getattr(self, "max_logit_diff", 0.0), float(diff[m].max()) if m.any() else 0.0)
     if c["shadow_rounds"] % 50 == 0 or int((~positive[m]).sum()):
         logger.info("loopmax_round_shadow_sampled rows=%d support_changes=%d rows_changed=%d zero_prob=%d "
-                    "max_logit_diff=%.4f", c["shadow_sampled_rows"], c["shadow_support_changes"],
-                    c["shadow_rows_with_support_change"], c["shadow_zero_probability_tokens"], self.max_logit_diff)
+                    "zero_prob_original=%d max_logit_diff=%.4f", c["shadow_sampled_rows"], c["shadow_support_changes"],
+                    c["shadow_rows_with_support_change"], c["shadow_zero_probability_tokens"],
+                    c["shadow_zero_probability_original"], self.max_logit_diff)
 
 
 RoundCache._shadow_sampled = _shadow_sampled_rows
