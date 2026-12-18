@@ -113,7 +113,8 @@ def law(logits, temperature, top_k, top_p):
 
 
 # LOOPMAX_DEBUG_LAWPROBE="a,b" (development only; synchronising, never during capture): log every law row whose two most
-# probable tokens are a and b (either order), with their unfiltered probabilities and the calling functions. Run with
+# probable tokens are a and b (either order), with its six most probable tokens' unfiltered probabilities and the
+# calling functions. Run with
 # LOOPMAX_DEBUG_EAGER_DECODE=1 so that decode rounds execute eagerly (the same kernels as the graphs).
 LAW_PROBE = tuple(int(x) for x in os.environ["LOOPMAX_DEBUG_LAWPROBE"].split(",")) if os.environ.get("LOOPMAX_DEBUG_LAWPROBE") else None
 
@@ -121,7 +122,7 @@ LAW_PROBE = tuple(int(x) for x in os.environ["LOOPMAX_DEBUG_LAWPROBE"].split(","
 def _probe_law(probs):
     import logging
     import sys
-    top = probs.topk(2, dim=-1)
+    top = probs.topk(6, dim=-1)
     hit = ((top.indices[:, 0] == LAW_PROBE[0]) & (top.indices[:, 1] == LAW_PROBE[1])) | \
           ((top.indices[:, 0] == LAW_PROBE[1]) & (top.indices[:, 1] == LAW_PROBE[0]))
     rows = hit.nonzero().flatten().tolist()
