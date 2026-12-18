@@ -95,14 +95,17 @@ def law(logits, temperature, top_k, top_p):
     temperature, top_k, top_p = temperature.float().contiguous(), top_k.contiguous(), top_p.float().contiguous()
     probs = softmax(logits.float() / temperature[:, None])
     vocab = probs.shape[-1]
-    by_k = top_k_renorm(probs, top_k.clamp(max=vocab).to(torch.int32))
-    by_p = top_p_renorm(probs, top_p)
     # A disabled filter keeps every token (SGLang's unfiltered path samples the softmax itself); FlashInfer's fp32
     # top-p search at p = 1 can drop tiny positive entries, so its mask is bypassed on disabled rows.
-    keep_k = (top_k[:, None] >= vocab) | (by_k > 0)
-    keep_p = (top_p[:, None] >= 1) | (by_p > 0)
-    joint = torch.where(keep_k & keep_p, probs, 0)
-    return joint / joint.sum(-1, keepdim=True)
+    # (One filter output alive at a time and in-place masking: these rows are [rows, V] fp32 inside CUDA graphs.)
+    keep = top_k_renorm(probs, top_k.clamp(max=vocab).to(torch.int32)) > 0
+    keep |= top_k[:, None] >= vocab
+    keep_p = top_p_renorm(probs, top_p) > 0
+    keep_p |= top_p[:, None] >= 1
+    keep &= keep_p
+    del keep_p
+    probs.mul_(keep)  # probs are finite and >= 0: x * 1 = x, x * 0 = 0, as torch.where(keep, probs, 0)
+    return probs.div_(probs.sum(-1, keepdim=True))
 
 
 def flag(errors, bad, bit):
@@ -222,10 +225,22 @@ def gate(candidates, d, s, count, stops, uniforms, params, errors):
     return dict(passed=passed, matched=matched, has_extra=has_extra, extra=extra, stop=stop, shallow=shallow)
 
 
-def block_laws(d, s, shallow):
-    """Law rows of one block [n, 16, V]: row r is the law of block row r + 1 (row 15: the bonus law s_15)."""
-    rows = torch.where(shallow[..., None], s[:, :CANDIDATES], d)
-    return torch.cat((rows, s[:, CANDIDATES:]), dim=1)
+def block_laws(d, s, shallow, out=None):
+    """Law rows of one block [n, 16, V]: row r is the law of block row r + 1 (row 15: the bonus law s_15).
+
+    With `out` ([n, 16, V]) the rows are written in place without [n, 15, V] temporaries: d * (1 - m) + s * m with
+    m in {0, 1} is exactly torch.where(m, s, d) for finite laws.
+    """
+    if out is None:
+        rows = torch.where(shallow[..., None], s[:, :CANDIDATES], d)
+        return torch.cat((rows, s[:, CANDIDATES:]), dim=1)
+    m = shallow[..., None].to(out.dtype)
+    head = out[:, :CANDIDATES]
+    head.copy_(d)
+    head.mul_(1 - m)
+    head.addcmul_(s[:, :CANDIDATES], m)
+    out[:, CANDIDATES:].copy_(s[:, CANDIDATES:])
+    return out
 
 
 def greedy_gate(candidates, predictions, stops):
@@ -278,7 +293,8 @@ def verify(chain, row_logits, total_rows, row_lane, params, law_rows, uniforms, 
     live = pos < length[:, None]
     lanes = torch.arange(n, device=device)
     safe_tokens = tokens.clamp(min=0)
-    proposal_law = law_rows[chain.laws.clamp(min=0)].gather(-1, safe_tokens[..., None]).squeeze(-1)
+    # q(x) of every proposal, read without gathering whole law rows ([n, width, V] would be large).
+    proposal_law = law_rows.reshape(-1)[chain.laws.clamp(min=0) * vocab + safe_tokens]
     flag(errors, live & ~greedy[:, None] & ~(proposal_law > 0), E_PROPOSAL)
     accepted = torch.zeros((n, width), dtype=torch.bool, device=device)
     alive = torch.ones(n, dtype=torch.bool, device=device)

@@ -72,13 +72,22 @@ def capture(rt, body, pool):
     """Warm up and capture `body` on a private stream; returns the graph and the body's outputs."""
     backend, device = rt.backend, rt.device
     previous = backend.forward_metadata
-    stream = torch.cuda.Stream(device=device)
+    if rt.sampling is None:
+        stream = torch.cuda.Stream(device=device)
+    else:
+        # One capture stream for every graph: the caching allocator reuses a freed pool block only for the stream that
+        # allocated it, so with a fresh stream per capture each sampled round graph kept its own copy of the [rows, V]
+        # law temporaries (about 3.4 GiB at 64 lanes; measured, LOOPMAX_DEBUG_MEM).
+        stream = rt.sampling.capture_stream
     current = torch.cuda.current_stream(device)
     stream.wait_stream(current)
     try:
         with torch.cuda.stream(stream):
             body()
             stream.synchronize()
+            if rt.sampling is not None:
+                # The eager warm-up's [rows, V] sampling temporaries would stay cached outside the graph pool.
+                torch.cuda.empty_cache()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=stream, pool=pool):
                 out = body()
@@ -260,7 +269,7 @@ class Round:
         uniforms = self.rng[:, level * sampling.BLOCK_UNIFORMS:(level + 1) * sampling.BLOCK_UNIFORMS]
         v = sampling.gate(candidates, d, s, count, self.eos.long(), uniforms, self.sp, self.errors)
         greedy = self.sp.greedy
-        self.laws[level, :n].copy_(sampling.block_laws(d, s, v["shallow"]))
+        sampling.block_laws(d, s, v["shallow"], out=self.laws[level, :n])
         match = torch.where(greedy, g_match, v["matched"].int())
         anchor = torch.where(greedy, g_anchor.long(), v["extra"])
         stop = torch.where(greedy, g_stop != 0, v["stop"])
@@ -497,6 +506,7 @@ class RoundCache:
         self.fused_sizes = sorted({max(1, self.cap // 2), self.cap})
         self.check = os.environ.get("LOOPMAX_CHECK") == "1"
         self.extend_any = os.environ.get("LOOPMAX_DEBUG_EXTEND_ANY") == "1"
+        self.debug_mem = os.environ.get("LOOPMAX_DEBUG_MEM") == "1"
         if self.extend_any and not sampling.enabled():
             raise ValueError("LOOPMAX_DEBUG_EXTEND_ANY=1 is a sampling test policy")
         self.graphs, self.prefills = {}, {}
@@ -508,7 +518,8 @@ class RoundCache:
             vocab = rt.target.model.config.vocab_size
             rt.sampling = types.SimpleNamespace(
                 laws=torch.zeros((self.depth, self.cap, BLOCK_WIDTH, vocab), dtype=torch.float32, device=rt.device),
-                errors=torch.zeros(1, dtype=torch.int32, device=rt.device))
+                errors=torch.zeros(1, dtype=torch.int32, device=rt.device),
+                capture_stream=torch.cuda.Stream(device=rt.device))
             self.host = [torch.zeros((max(self.cap, 64), 6), dtype=torch.long, pin_memory=True) for _ in range(4)]
             self.host_turn = 0
             atexit.register(lambda: logger.info("loopmax_counters_final %s", json.dumps(dict(self.counters))))
@@ -528,7 +539,12 @@ class RoundCache:
             elif not self._free():
                 self.counters["round_graph_refused_memory"] += 1
             else:
+                before = torch.cuda.mem_get_info(self.runtime.device)[0]
                 entry = self.graphs[key] = Round(self.runtime, self.depth, size, slab, stop_width, self.pool)
+                if self.debug_mem:
+                    after = torch.cuda.mem_get_info(self.runtime.device)[0]
+                    logger.info("loopmax_capture_mem round=%s used_mib=%.0f free_mib=%.0f reserved_mib=%.0f", key,
+                                (before - after) / 2**20, after / 2**20, torch.cuda.memory_reserved() / 2**20)
         return entry
 
     def _prefill_entry(self, slab):
