@@ -325,6 +325,7 @@ def report_acceptance(_, manager, meta_info, recv_obj, i):
 # Server totals of the per-request counters, and the round counters of the live worker (both modes; logging only).
 REQUEST_TOTALS = Counter()
 ROUND_COUNTERS = None
+SOLO_COUNTERS = Counter()  # solo mode (no RoundCache): prefill graph use and prefetch attempts
 SNAPSHOT_RID_PREFIX = "loopmax-counters"
 
 
@@ -332,7 +333,7 @@ def finish_request(req, tree_cache, *, checkpoint):
     if req.finished() and req.rid.startswith(SNAPSHOT_RID_PREFIX):
         # An explicit counter snapshot (a client sends this request before tearing the server down).
         logger.info("loopmax_counters_snapshot %s", json.dumps(dict(
-            rid=req.rid, rounds=dict(ROUND_COUNTERS or {}), requests=dict(REQUEST_TOTALS))))
+            rid=req.rid, rounds=dict(ROUND_COUNTERS or {}), solo=dict(SOLO_COUNTERS), requests=dict(REQUEST_TOTALS))))
     stats = getattr(req, "loopmax_stats", None)
     if stats is None or not req.finished() or req.rid.startswith(HEALTH_CHECK_RID_PREFIX):
         return
@@ -531,6 +532,8 @@ class LoopMaxWorker(BaseSpecWorker):
         if batch.forward_mode.is_extend():
             self._bind_request(batch, req)
             anchor = self.prefill.run(batch.input_ids, req.kv.req_pool_idx)
+            SOLO_COUNTERS["solo_prefills"] += 1
+            SOLO_COUNTERS["solo_prefill_eager"] += int(anchor is None)
             if anchor is None:
                 logits = target.forward(batch.input_ids)
                 anchor = logits[-1].argmax().reshape(1) if sm is None else sm.sample(logits[-1:])
@@ -597,6 +600,8 @@ class LoopMaxWorker(BaseSpecWorker):
             on_publish(seq_lens)
         if packet is not None:
             self.pending = self.drafter.block_graphs.prefetch(packet, prefix, width, remaining)
+            SOLO_COUNTERS["prefetch_attempts"] += 1
+            SOLO_COUNTERS["prefetch_queued"] += int(bool(self.pending))
         result = GenerationBatchResult(
             logits_output=LogitsProcessorOutput(next_token_logits=None),
             next_token_ids=ids, next_draft_input=WindowInput(anchor),
@@ -745,6 +750,7 @@ class LoopMaxWorker(BaseSpecWorker):
         running = getattr(batch, "loopmax_running", None)
         if running is None or _Stash.round is not None:
             return None
+        self.rounds.counters["fuse_opportunities"] += 1
         del batch.loopmax_running
         reqs = running.reqs
         if not reqs or any(not hasattr(req, "loopmax_stops") or req.finished() for req in reqs):
@@ -761,6 +767,7 @@ class LoopMaxWorker(BaseSpecWorker):
                               prompt=batch, params=[_params(req) for req in reqs])
         if out is None:
             return None
+        self.rounds.counters["fused_prefills"] += 1
         result, first_tokens = out
         _Stash.round = list(reqs), result
         return first_tokens
@@ -791,6 +798,7 @@ class LoopMaxWorker(BaseSpecWorker):
             out = self.rounds.run(batch, prefixes, remaining, [req.loopmax_stops for req in batch.reqs], reserve)
             if out is None:
                 self.rounds.counters["eager_decode_rounds"] += 1
+                self.rounds.counters["eager_decode_no_round"] += 1
                 out = self.packed.decode(batch, prefixes, remaining, reserve)
             return (*out, None, None)
         params = [_params(req) for req in batch.reqs]
@@ -800,6 +808,7 @@ class LoopMaxWorker(BaseSpecWorker):
                                   params=params)
         if out is None:
             self.rounds.counters["eager_decode_rounds"] += 1
+            self.rounds.counters["eager_decode_debug" if self.debug_eager_decode else "eager_decode_no_round"] += 1
             *out, info = self.packed.decode_sampled(batch, prefixes, remaining, reserve, params)
             out = (*out, self.rounds.publish(info))
         ids, accepted, anchors, seq_lens, proposals, stats, info = out

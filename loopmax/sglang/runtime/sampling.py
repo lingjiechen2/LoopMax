@@ -158,9 +158,11 @@ def draw(weights, uniforms, errors=None, active=None, site=0):
     `uniforms` [m] lie in [0, 1). The CDF is integer: each row is scaled to a mass of about 2^40 and truncated to int64;
     the int64 cumulative sum is exact and monotone whatever order the GPU adds in (a floating-point cumsum is not:
     CUDA's single-row scan was measured decreasing and rising across zero weights on a real residual row, which let the
-    search land on a zero-weight token). Scaling: s1 = 2^min(-e, 100) with total = f * 2^e, f in [0.5, 1) (a power of
-    two, so w * s1 is exact, also for subnormal rows), then s2 = 2^40 / (total * s1) (finite, <= 2^89), one rounding
-    per entry as in the former fp32 CDF; scaling a row by a power of two does not change any integer weight. The
+    search land on a zero-weight token). Scaling: s1 = 2^clamp(-e, 0, 100) with total = f * 2^e, f in [0.5, 1) (a power
+    of two, so w * s1 is exact, also for subnormal rows), then s2 = 2^40 / (total * s1) (finite, <= 2^89), one rounding
+    per entry as in the former fp32 CDF. For row totals in [2^-100, 1] (every probability and residual row) total * s1
+    has the same mantissa under any power-of-two scaling of the row, so the integer weights are scale invariant; larger
+    totals (s1 = 1) use a rounded reciprocal and are not covered by that statement. The
     threshold is floor(k * mass / 2^24) with k = floor(u * 2^24), computed exactly in int64 (u's resolution is 2^-24 in
     fp32), so 0 <= threshold < mass and the first entry whose cumulative sum exceeds it has a positive integer weight,
     hence a positive weight. Entries below about 2^-40 of the row mass are never drawn (at most V * 2^-40 of the mass in

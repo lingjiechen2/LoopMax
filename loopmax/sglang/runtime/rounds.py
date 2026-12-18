@@ -613,11 +613,16 @@ class RoundCache:
         prompts' first tokens.
         """
         n, rt = len(prefixes), self.runtime
+        # Counters (logging only): attempts and the reason of every None, per eligible opportunity (PLAN_v3 J).
+        kind = "fused" if prompt is not None else "round"
+        self.counters[f"{kind}_attempts"] += 1
         stop_width = max(8, triton.next_power_of_2(max(1, max(map(len, stops)))))
         if n < 1 or min(remaining) < 1 or max(prefixes) + BLOCK_WIDTH > rt.context or stop_width > 32:
+            self.counters[f"{kind}_declined_shape"] += 1
             return None
         layout = self._layout(prompt) if prompt is not None else None
         if prompt is not None and layout is None:
+            self.counters["fused_declined_layout"] += 1
             return None
         # Blocks each lane may chain: every one needs sixteen KV slots and sixteen tokens of budget.
         depths = [max(1, min(self.depth, r // BLOCK_WIDTH, (rt.context - p) // BLOCK_WIDTH))
@@ -627,6 +632,7 @@ class RoundCache:
         if need:
             # A lane with fewer than sixteen tokens left still binds a whole block. The rows past
             # its budget are scratch slots of its own and are never committed.
+            self.counters["reserve_attempts"] += 1
             try:
                 reserve(need, [prefixes[i] + max(BLOCK_WIDTH, min(128, remaining[i])) for i in need], round_up=False)
             except (RuntimeError, ValueError):
@@ -635,6 +641,7 @@ class RoundCache:
         size = next(s for s in self.fused_sizes if s >= n) if layout else self._size(n)
         entry = self._entry(size, layout[0] if layout else 0, stop_width)
         if entry is None:
+            self.counters[f"{kind}_declined_no_graph"] += 1
             return None
         pad = size - n
         anchors, rows, lengths = batch.spec_info.bonus_tokens.reshape(n), batch.req_pool_indices, batch.seq_lens
