@@ -22,7 +22,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 
 from .options import ALGORITHM
-from .runtime import BLOCK_WIDTH
+from .runtime import BLOCK_WIDTH, sampling
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,22 @@ def _init_request(req):
             req.loopmax_rounds = []
 
 
+def _params(req):
+    """The request's normalised sampling parameters: (temperature, top_k, top_p); top_k == 1 is greedy."""
+    sp = req.sampling_params
+    return float(sp.temperature), int(sp.top_k), float(sp.top_p)
+
+
+def _sample_rows(logits, params, errors):
+    """First tokens of prompts from their last-row logits [k, V] (sampling), eagerly."""
+    device = logits.device
+    values = torch.tensor([[p[0] for p in params], [p[2] for p in params]], dtype=torch.float32, device=device)
+    top_k = torch.tensor([p[1] for p in params], dtype=torch.long, device=device)
+    probs = sampling.law(logits, values[0], top_k, values[1])
+    drawn = sampling.draw(probs, torch.rand(len(params), device=device), errors)
+    return torch.where(top_k == 1, logits.argmax(-1), drawn)
+
+
 def _remaining(req, prefix, context_limit):
     """Rows the request may still verify. Its pending anchor is emitted but not yet in the KV cache."""
     return max(0, min(context_limit - 1,
@@ -161,13 +177,25 @@ def _account(result, batch):
         result.cap_lens = result.accept_lens.new_tensor(proposals)
     tokens = result.next_token_ids.tolist()
     lengths = result.accept_lens.tolist()
+    # Sampling: per lane (accepted proposals, last emitted token is a proposal, proposals) and the error flag,
+    # copied to pinned memory before SGLang's own copy of the result, which this runs after.
+    info = getattr(result, "loopmax_info", None)
+    if info is not None:
+        info = info.tolist()
+        if info and info[0][3]:
+            raise RuntimeError(f"LOOPMAX sampling failed on the device (error flags {info[0][3]:#x})")
+        proposals = [row[2] for row in info]
+        result.cap_lens = result.accept_lens.new_tensor(proposals)
     bonus = []
+    total = 0
     for i, req in enumerate(batch.reqs):
         if req.finished() or req.is_retracted:
             bonus.append(1)
             continue
-        matched = lengths[i] - 1
+        # An accepted terminal extra makes every emitted token a proposal.
+        matched = lengths[i] - 1 if info is None else info[i][0]
         emitted = _first_stop(req, tokens[i * stride:i * stride + lengths[i]])
+        total += emitted
         if emitted != lengths[i]:
             result.accept_lens[i] = emitted
         # A stop inside the matched prefix emits drafts only. Otherwise the last emitted token
@@ -179,8 +207,13 @@ def _account(result, batch):
         stats.update(result.loopmax_stats[i])
         stats["proposed_tokens"] += proposals[i]
         stats["accepted_tokens"] += min(matched, emitted)
+        if info is not None:
+            stats["terminal_extras_emitted"] += int(info[i][1] and emitted == lengths[i])
     # SGLang takes one bonus count for the whole batch; resolve_windows reconciles the other rows.
     result.num_non_draft_tokens_per_req = max(bonus)
+    if info is not None:
+        # With lanes of both kinds the scalar bonus count misstates the batch's tokens; report what was emitted.
+        result.get_num_generated_tokens = lambda batch_size, total=total: total
     return bonus
 
 
@@ -354,6 +387,8 @@ class LoopMaxWorker(BaseSpecWorker):
         checkpoint = _checkpoint_path(spec.speculative_draft_model_path, spec.speculative_draft_model_revision)
         runner = self.target_worker.model_runner
         drafter = {"ouro": OuroDrafter, "huginn_raven": HuginnDrafter}[runner.model.config.model_type]
+        if sampling.enabled() and drafter is not OuroDrafter:
+            raise ValueError("LOOPMAX_SAMPLING=1 supports Ouro targets only")
         self.target = Target(runner, single_request=self.single_request)
         try:
             self.drafter = drafter(self.target, checkpoint)
@@ -361,6 +396,8 @@ class LoopMaxWorker(BaseSpecWorker):
             self.target.release_capture_slots()
         self.packed = PackedRuntime(self.target, self.drafter)
         self.check = os.environ.get("LOOPMAX_CHECK") == "1"
+        # LOOPMAX_DEBUG_EAGER_DECODE=1 (sampling tests only): every decode step takes the eager path.
+        self.debug_eager_decode = os.environ.get("LOOPMAX_DEBUG_EAGER_DECODE") == "1" and sampling.enabled()
         if self.single_request:
             self.single_block = round_depth() == 1
             self.prefill = SoloPrefill(self.packed)
@@ -408,6 +445,8 @@ class LoopMaxWorker(BaseSpecWorker):
             req.kv.kv_allocated_len = target.context_limit
         target.bind_mapping(row, pool.req_to_token[row, :target.context_limit], self.drafter)
         self.drafter.gate.set_stops(_request_stops(req))
+        if target.stages.sampling is not None:
+            target.stages.sampling.bind(_params(req), _request_stops(req))
         _init_request(req)
 
     @torch.inference_mode()
@@ -418,13 +457,18 @@ class LoopMaxWorker(BaseSpecWorker):
         accepted = packet = None
         stats = Counter()
         replayed = False
+        sm = target.stages.sampling
+        info = None
         if batch.forward_mode.is_extend():
             self._bind_request(batch, req)
             anchor = self.prefill.run(batch.input_ids, req.kv.req_pool_idx)
             if anchor is None:
-                anchor = target.forward(batch.input_ids)[-1].argmax().reshape(1)
+                logits = target.forward(batch.input_ids)
+                anchor = logits[-1].argmax().reshape(1) if sm is None else sm.sample(logits[-1:])
             else:
                 target.cache_length = batch.input_ids.numel()
+                if sm is not None:
+                    anchor = sm.sample(anchor)
             ids = anchor
         else:
             # The pending anchor has been emitted. The target's KV ends just before it.
@@ -440,9 +484,30 @@ class LoopMaxWorker(BaseSpecWorker):
                 accepted = torch.ones_like(seq_lens)
                 if remaining:
                     # The last row of the budget or of the context: one autoregressive step.
-                    ids = anchor = target.verify_ids(anchor).clone()
+                    if sm is None:
+                        ids = anchor = target.verify_ids(anchor).clone()
+                    else:
+                        ids = anchor = target.sample_next(anchor, sm)
                     seq_lens = seq_lens + accepted
                     stats["ar_tail_rounds"] = 1
+            elif sm is not None:
+                # Sampling: a sampled request's window is capped at SoloSampling.CAP rows (PLAN_v2 D2).
+                anchor_in = anchor
+                cap = BLOCK_WIDTH if self.single_block else (remaining if sm.is_greedy else sm.CAP)
+                budget = min(remaining, cap)
+                width, blocks = self.drafter.window.propose(anchor, budget, pending)
+                packet, window = target.stages.finish_sampled(width)
+                replayed = target.stages.replayed
+                ids = packet[1:1 + width]
+                accepted = packet[:1] + 1
+                anchor = ids.gather(0, packet[:1])
+                seq_lens = seq_lens + accepted
+                if sm.check or sm.debug_rng:
+                    self._check_window(req, batch, anchor_in, prefix, width, blocks, packet, stats)
+                info = self._publish_single(window)
+                stats.update(verification_rounds=1, verify_rows=width, blocks=blocks,
+                             cap_windows=int(width == sm.CAP), eager_full_stages=int(not replayed),
+                             prefetched_windows=int(pending))
             else:
                 budget = min(remaining, BLOCK_WIDTH) if self.single_block else remaining
                 width, blocks = self.drafter.window.propose(anchor, budget, pending)
@@ -467,7 +532,66 @@ class LoopMaxWorker(BaseSpecWorker):
         )
         result.loopmax_stats = [stats]
         result.loopmax_proposed = [ids.numel() - 1]
+        if info is not None:
+            result.loopmax_info = info
         return result
+
+    def _check_window(self, req, batch, anchor, prefix, width, blocks, packet, stats):
+        """Development checks of a sampled window (synchronising): LOOPMAX_DEBUG_RNG=1 and LOOPMAX_CHECK=1."""
+        sm, target = self.target.stages.sampling, self.target
+        if sm.debug_rng:
+            # Every block read its own row, in order, and no row's values were seen in an earlier window.
+            used = int(sm.cursor)
+            consumed, expected = sm.consumed[:used].cpu(), sm.rng[:used, :4].cpu()
+            seen = getattr(self, "_rng_seen", set())
+            keys = [tuple(row) for row in consumed.tolist()]
+            stats["rng_windows"] += 1
+            stats["rng_rows"] += used
+            stats["rng_rows_out_of_order"] += int((consumed != expected).any(1).sum())
+            stats["rng_rows_reused"] += sum(key in seen for key in keys) + len(keys) - len(set(keys))
+            stats["rng_max_blocks"] = max(stats["rng_max_blocks"], used)
+            stats["rng_split_crossings"] += int(prefix < self.drafter.split_prefix <= prefix + width - BLOCK_WIDTH)
+            seen.update(keys)
+            self._rng_seen = seen
+        if sm.check and not sm.is_greedy:
+            emitted = int(packet[0]) + 1
+            tokens = torch.cat((anchor.reshape(1), packet[1:emitted]))
+            rows = sm.check_rows[:emitted]
+            original = sm.check_logits[rows].float()
+            committed = target.cache_length
+            target.cache_length = prefix
+            processor = target.model.post_executor.logits_processor
+            from .runtime.target import _verify_logits_metadata
+
+            pool = target.runner.token_to_kv_pool
+            slots = target._slots[prefix:prefix + emitted].long()
+            saved = sampling.save_kv(pool, slots)
+            with processor.register_forward_pre_hook(_verify_logits_metadata):
+                shadow = target.forward(tokens, verifying=True).float()
+            sampling.restore_kv(pool, slots, saved)
+            target.cache_length = committed
+            p = (sm.temperature.expand(emitted), sm.top_k.expand(emitted), sm.top_p.expand(emitted))
+            law_a, law_b = sampling.law(original, *p), sampling.law(shadow, *p)
+            expected = packet[1:1 + emitted]
+            stats["check_rows"] += emitted
+            stats["check_support_changes"] += int(((law_a > 0) != (law_b > 0)).sum())
+            stats["check_zero_probability_tokens"] += int((law_b.gather(1, expected[:, None]) <= 0).sum())
+            stats["check_max_logit_diff_x1000"] = max(stats["check_max_logit_diff_x1000"],
+                                                      int(1000 * float((original - shadow).abs().max())))
+
+    def _publish_single(self, window):
+        """Copy the window's accounting (accepted proposals, terminal extra, proposals, error flag) to the host."""
+        sm = self.target.stages.sampling
+        if not hasattr(self, "_single_host"):
+            self._single_host = [torch.zeros((1, 4), dtype=torch.long, pin_memory=True) for _ in range(2)]
+            self._single_turn = 0
+        slot = self._single_host[self._single_turn]
+        self._single_turn ^= 1
+        row = torch.cat((window[1:2], window[3:4], window[2:3], sm.errors.long()))
+        slot[0].copy_(row, non_blocking=True)
+        # Ordered after the copy on this stream, and before the next window's first block.
+        sm.errors.zero_()
+        return slot
 
     # ---- several requests: one round per scheduler step
     def _budget(self, batch, prefixes):
@@ -493,7 +617,14 @@ class LoopMaxWorker(BaseSpecWorker):
         if tokens is None:
             tokens = self.rounds.prefill(batch)
         if tokens is None:
-            return self.packed.prefill(batch)
+            self.rounds.counters["eager_prefills"] += 1
+            tokens = self.packed.prefill(batch)
+            if self.packed.sampling is not None:
+                tokens = _sample_rows(tokens, [_params(req) for req in batch.reqs], self.packed.sampling.errors)
+            return tokens
+        if self.packed.sampling is not None:
+            # The graphs returned each prompt's last-row logits.
+            return _sample_rows(tokens, [_params(req) for req in batch.reqs], self.packed.sampling.errors)
         if self.check:
             # Development check: the eager prefill rewrites the same prompt KV.
             reference = self.packed.prefill(batch)
@@ -519,7 +650,7 @@ class LoopMaxWorker(BaseSpecWorker):
         except RuntimeError:
             return None
         out = self.rounds.run(running, prefixes, remaining, [req.loopmax_stops for req in reqs], reserve,
-                              prompt=batch)
+                              prompt=batch, params=[_params(req) for req in reqs])
         if out is None:
             return None
         result, first_tokens = out
@@ -531,38 +662,57 @@ class LoopMaxWorker(BaseSpecWorker):
         stash, _Stash.round = _Stash.round, None
         if stash is None:
             return None
-        reqs, (ids, accepted, anchors, seq_lens, proposals, stats) = stash
+        reqs, (ids, accepted, anchors, seq_lens, proposals, stats, *info) = stash
+        info = info[0] if info else None
         count = len(reqs)
         if len(batch.reqs) < count or any(a is not b for a, b in zip(batch.reqs, reqs)):
             # A request left between the two steps. Recomputing overwrites its tentative KV.
+            self.rounds.counters["stash_dropped"] += 1
             return None
         if len(batch.reqs) == count:
-            return ids, accepted, anchors, seq_lens, proposals, stats, None
+            return ids, accepted, anchors, seq_lens, proposals, stats, None, info
         # The requests that just prefilled keep their first token as their anchor.
         anchors = torch.cat((anchors, batch.spec_info.bonus_tokens.reshape(-1)[count:].to(anchors.dtype)))
         seq_lens = torch.cat((seq_lens, batch.seq_lens[count:]))
-        return ids, accepted, anchors, seq_lens, proposals, stats, list(range(count))
+        return ids, accepted, anchors, seq_lens, proposals, stats, list(range(count)), info
 
     def _decode(self, batch):
         prefixes = batch.seq_lens_cpu.tolist()
         remaining, reserve = self._budget(batch, prefixes)
-        out = self.rounds.run(batch, prefixes, remaining, [req.loopmax_stops for req in batch.reqs], reserve)
+        if self.packed.sampling is None:
+            out = self.rounds.run(batch, prefixes, remaining, [req.loopmax_stops for req in batch.reqs], reserve)
+            if out is None:
+                self.rounds.counters["eager_decode_rounds"] += 1
+                out = self.packed.decode(batch, prefixes, remaining, reserve)
+            return (*out, None, None)
+        params = [_params(req) for req in batch.reqs]
+        out = None
+        if not self.debug_eager_decode:
+            out = self.rounds.run(batch, prefixes, remaining, [req.loopmax_stops for req in batch.reqs], reserve,
+                                  params=params)
         if out is None:
-            out = self.packed.decode(batch, prefixes, remaining, reserve)
-        return (*out, None)
+            self.rounds.counters["eager_decode_rounds"] += 1
+            *out, info = self.packed.decode_sampled(batch, prefixes, remaining, reserve, params)
+            out = (*out, self.rounds.publish(info))
+        ids, accepted, anchors, seq_lens, proposals, stats, info = out
+        return ids, accepted, anchors, seq_lens, proposals, stats, None, info
 
     @torch.inference_mode()
     def _forward_rounds(self, batch, on_publish):
         seq_lens = batch.seq_lens
-        accepted = proposals = stats = owners = None
+        accepted = proposals = stats = owners = info = None
         if batch.forward_mode.is_extend():
             ids = anchors = self._prefill(batch)
             stride = 1
         else:
-            ids, accepted, anchors, seq_lens, proposals, stats, owners = (
+            ids, accepted, anchors, seq_lens, proposals, stats, owners, info = (
                 self._deliver_round(batch) or self._decode(batch))
             stride = ids.shape[1]
             ids = ids.flatten()
+            counters = self.rounds.counters
+            counters["decode_steps"] += 1
+            if counters["decode_steps"] % 200 == 0:
+                logger.info("loopmax_counters %s", json.dumps(dict(counters)))
         if on_publish is not None:
             on_publish(seq_lens)
         result = GenerationBatchResult(
@@ -578,4 +728,6 @@ class LoopMaxWorker(BaseSpecWorker):
                 result.cap_lens = proposals
             if owners is not None:
                 result.loopmax_ready_owners = owners
+            if info is not None:
+                result.loopmax_info = info
         return result

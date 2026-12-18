@@ -23,7 +23,7 @@ import triton
 import triton.language as tl
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 
-from . import BLOCK_WIDTH, MIN_MATCH
+from . import BLOCK_WIDTH, MIN_MATCH, sampling
 from .target import _verify_logits_metadata
 
 logger = logging.getLogger(__name__)
@@ -109,6 +109,16 @@ class BlockGraphs:
         target = drafter.target
         self.drafter = drafter
         self.stages = target.stages
+        # Sampling: the same graphs draw, gate and stage the laws of every block (runtime/sampling.py).
+        self.sampling = target.stages.sampling
+        if self.sampling is not None:
+            from .rounds import round_depth
+
+            # LOOPMAX_BLOCKS=1 (one block per window): blocks stay RAW, as in the batched b1 rounds.
+            self.gating = round_depth() > 1
+            self.rows16 = torch.arange(BLOCK_WIDTH, device=target.device)
+            self.count = torch.full((1,), BLOCK_WIDTH - 1 if self.gating else 0, dtype=torch.long,
+                                    device=target.device)
         self.offset = torch.zeros(1, dtype=torch.int32, device=target.device)
         self.boundary = drafter.committed_length
         # The first block after a verified window is queued on a stream of its own, so the
@@ -144,7 +154,44 @@ class BlockGraphs:
                     self.graphs[split] = graph
                 current.wait_stream(stream)
 
+    def _run_sampled(self, verifier):
+        drafter, sm = self.drafter, self.sampling
+        logits = drafter._forward(BLOCK_WIDTH - 1)
+        row = sm.block_row()
+        candidates, d = sampling.draft(logits[None], sm.params, row[:, :BLOCK_WIDTH - 1])
+        candidates = candidates[0]
+        ids = verifier.batch.input_ids
+        ids[:1].copy_(drafter.ids[:1])
+        ids[1:].copy_(candidates)
+        verifier.prefix.copy_(drafter.prefix_length)
+        carried, shallow_logits = verifier._run(drafter.model)
+        predictions = shallow_logits.argmax(dim=-1)
+        packet = drafter.gate.run(candidates, predictions)  # the greedy verdict
+        s = sm.params.law(shallow_logits, sm.lane[:BLOCK_WIDTH])[None]
+        v = sampling.gate(candidates[None], d, s, self.count, sm.stops, row, sm.params, sm.errors)
+        passed, matched = v["passed"], v["matched"].long()
+        # The packet `decide` reads: a failed gate never extends; the next anchor is the block's extra.
+        sampled = torch.stack((torch.where(passed, matched, 0), v["extra"],
+                               (v["stop"] | ~passed).long()), 1).int()[0]
+        packet.copy_(torch.where(sm.greedy, packet, sampled))
+        offset = self.offset.long()
+        rows = (offset + 1 + self.rows16).clamp(max=sm.laws.shape[0] - 1)
+        sm.laws.index_copy_(0, rows, sampling.block_laws(d, s, v["shallow"])[0])
+        # The window's verification ends with this block unless another one follows and overwrites these.
+        extra = v["has_extra"] & ~sm.greedy
+        end = torch.where(extra, offset + matched + 1,
+                          torch.where(passed & ~sm.greedy, offset + matched, offset + BLOCK_WIDTH - 1))
+        sm.end.copy_(end)
+        sm.terminal.copy_(extra.int())
+        sm.extra.copy_(v["extra"])
+        width = carried.shape[1]
+        _save[(BLOCK_WIDTH, triton.cdiv(width, 512))](
+            ids, carried, self.stages.ids, self.stages.carried, self.offset, width, 512)
+        return candidates, predictions
+
     def _run(self, verifier):
+        if self.sampling is not None:
+            return self._run_sampled(verifier)
         drafter = self.drafter
         candidates = drafter._forward(BLOCK_WIDTH - 1).argmax(dim=-1)
         ids = verifier.batch.input_ids
@@ -186,6 +233,9 @@ class BlockGraphs:
         if (remaining - width < BLOCK_WIDTH or last + BLOCK_WIDTH > self.drafter.target.context_limit
                 or self._split(prefix + 1) != self._split(last)):
             return False
+        if self.sampling is not None:
+            # The next window's uniforms, ordered before the queued block on the forward stream.
+            self.sampling.refill()
         # The result's copy to the host waits for the forward stream, so the block goes to the
         # side stream, after the full-depth graph has read the KV and produced the packet.
         self.packet_ready.record(torch.cuda.current_stream(self.offset.device))
@@ -275,14 +325,16 @@ class DeviceWindow:
         prefix = target.cache_length
         if not 1 <= remaining <= self.limit - prefix:
             raise ValueError("The window must fit in the request's reserved KV slots")
+        sm = self.block_graphs.sampling
         if prefetched:
             # The window consumes the gate, the staged rows and the KV of the queued block.
             self.block_graphs.wait_prefetch()
+        elif sm is not None:
+            sm.refill()
         if remaining < BLOCK_WIDTH:
             if prefetched:
                 raise RuntimeError("A prefetched block cannot fit this request's tail")
-            candidates = drafter.propose_tail(anchor, remaining - 1, prefix)
-            stages.shallow(anchor, candidates, 0, project=False)
+            self._tail(anchor, remaining - 1, prefix, 0)
             return remaining, 1
         if not prefetched:
             self.block_graphs.replay(anchor, prefix, 0)
@@ -302,6 +354,22 @@ class DeviceWindow:
         stages.valid = width - tail
         if tail:
             offset = width - tail
-            candidates = drafter.propose_tail(correction, tail - 1, prefix + offset)
-            stages.shallow(correction, candidates, offset, project=False)
+            self._tail(correction, tail - 1, prefix + offset, offset)
         return width, blocks + int(tail > 0)
+
+    def _tail(self, anchor, count, prefix, offset):
+        """A block shorter than sixteen rows, eagerly; with sampling a RAW block that ends the window."""
+        drafter, stages, sm = self.drafter, self.stages, self.block_graphs.sampling
+        if sm is None:
+            candidates = drafter.propose_tail(anchor, count, prefix)
+        else:
+            row = sm.block_row()
+            candidates = drafter.ids[:0]
+            if count:
+                logits = drafter.propose_tail(anchor, count, prefix, logits=True)
+                candidates, d = sampling.draft(logits[None], sm.params, row[:, :count])
+                candidates = candidates[0]
+                sm.laws[offset + 1:offset + 1 + count].copy_(d[0])
+            sm.end.fill_(offset + count)
+            sm.terminal.zero_()
+        stages.shallow(anchor, candidates, offset, project=False)

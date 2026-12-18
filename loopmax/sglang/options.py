@@ -36,6 +36,15 @@ def configure_server(args):
         raise ValueError("LOOPMAX uses 16 input rows per draft block")
     if args.speculative_num_steps not in (None, 1) or args.speculative_eagle_topk not in (None, 1):
         raise ValueError("LOOPMAX does not use EAGLE steps or branching")
+    from .runtime import sampling
+
+    if sampling.enabled():
+        # The laws reproduce SGLang's FlashInfer sampler (PLAN_v2 Sec. 2.1, B6).
+        if getattr(args, "enable_deterministic_inference", False):
+            raise ValueError("LOOPMAX_SAMPLING=1 does not support deterministic inference")
+        if getattr(args, "sampling_backend", None) not in (None, "flashinfer"):
+            raise ValueError("LOOPMAX_SAMPLING=1 requires --sampling-backend flashinfer")
+        args.sampling_backend = "flashinfer"
     args.max_running_requests = args.max_running_requests or 1
     # Reservation, publication and cancellation share the scheduler step.
     args.disable_overlap_schedule = True
@@ -54,9 +63,13 @@ def validate_request(request, manager, *args, **kwargs):
 
     if get_spec().speculative_algorithm != ALGORITHM:
         return
+    from .runtime import sampling
+
     sp = request.sampling_params
-    if sp.top_k != 1:
+    if not sampling.enabled() and sp.top_k != 1:
         raise ValueError("LOOPMAX supports greedy decoding; use temperature=0")
+    if sampling.enabled() and (sp.top_k < 1 or not 0 < sp.top_p <= 1 or not sp.temperature > 0):
+        raise ValueError("LOOPMAX sampling needs temperature > 0, top_k >= 1 (or -1) and 0 < top_p <= 1")
     unsupported = [name for name in (
         "return_logprob", "return_sampling_mask", "return_hidden_states", "return_routed_experts",
         "return_indexer_topk", "return_entropy", "return_bytes", "require_reasoning",
@@ -72,5 +85,7 @@ def validate_request(request, manager, *args, **kwargs):
         unsupported.append("repetition penalty or beam search")
     if sp.n != 1:
         unsupported.append("multiple completions per request")
+    if getattr(sp, "sampling_seed", None) is not None:
+        unsupported.append("sampling_seed")
     if unsupported:
         raise ValueError("LOOPMAX does not support " + ", ".join(unsupported))

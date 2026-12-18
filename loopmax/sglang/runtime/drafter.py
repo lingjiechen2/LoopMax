@@ -41,8 +41,8 @@ class Drafter:
                     raise ValueError("LoopMax requires BF16 token/head/dim KV views for every plane it reads")
         return buffers
 
-    def propose_blocks(self, anchors, slots, visible, committed, *, proposal_count=None):
-        """Greedy candidates [lanes, 15] of one block per lane.
+    def propose_blocks(self, anchors, slots, visible, committed, *, proposal_count=None, return_logits=False):
+        """Greedy candidates [lanes, 15] of one block per lane (with return_logits: their logits [lanes, 15, V]).
 
         `slots[b, p]` is the KV slot of logical token p of lane b. Positions before `committed[b]`
         are read from the full-depth KV, positions up to `visible[b]` from the shallow KV.
@@ -87,23 +87,24 @@ class Drafter:
         current.wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            ids = self._forward(self.block_size - 1).argmax(dim=-1)
-        return graph, ids
+            logits = self._forward(self.block_size - 1)
+            ids = logits.argmax(dim=-1)
+        return graph, ids, logits
 
     @torch.inference_mode()
-    def propose_tail(self, anchor, count, prefix):
+    def propose_tail(self, anchor, count, prefix, *, logits=False):
         """Candidates of a block shorter than sixteen rows at the end of a request."""
         if not (0 <= count < self.block_size and self.target.cache_length <= prefix
                 and prefix + count + 1 <= self.target.context_limit):
             raise ValueError("Draft slots must fit after the visible KV prefix")
         if count == 0:
-            return self.ids[:0]
+            return self.ids[:0] if not logits else self.ids.new_zeros((0, self.model.config.vocab_size)).float()
         if isinstance(anchor, torch.Tensor):
             self.ids[0].copy_(anchor.reshape(()))
         else:
             self.ids[0].fill_(anchor)
         self.prefix_length.fill_(prefix)
         self.committed_length.fill_(self.target.cache_length)
-        graph, ids = self.graphs[prefix >= self.split_prefix]
+        graph, ids, rows = self.graphs[prefix >= self.split_prefix]
         graph.replay()
-        return ids[:count]
+        return rows[:count] if logits else ids[:count]

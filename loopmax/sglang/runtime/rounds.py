@@ -16,16 +16,18 @@ The host reads one integer between two graphs: how many lanes are at the gate.
 """
 
 from collections import Counter
+import json
 import logging
 import os
 import time
+import types
 
 import torch
 import triton
 import triton.language as tl
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 
-from . import BLOCK_WIDTH, MIN_MATCH
+from . import BLOCK_WIDTH, MIN_MATCH, sampling
 from .chain import ChainStage, adopt_chain, walk_chain
 from .packed import Stage, verify_packed
 
@@ -113,7 +115,11 @@ class Slab:
 
     def first_tokens(self, rt, stage, hidden, blocks):
         last = self.last_rows(stage, blocks)
-        return rt.project_rows(stage.batch, stage.batch.input_ids.index_select(0, last), hidden.index_select(0, last))
+        ids, rows = stage.batch.input_ids.index_select(0, last), hidden.index_select(0, last)
+        if sampling.enabled():
+            # Sampling: the logits of each prompt's last row; the worker draws the first tokens.
+            return rt.logits(stage.batch, ids, rows).float()
+        return rt.project_rows(stage.batch, ids, rows)
 
 
 class Prefill:
@@ -170,6 +176,26 @@ class Round:
         # Logical end of the rows each block keeps, and the slots it leaves unused after them.
         self.cut = torch.full((levels, n), rt.context, dtype=torch.int32, device=device)
         self.gap = torch.zeros((levels, n), dtype=torch.int32, device=device)
+        self.sampled = rt.sampling is not None
+        if self.sampled:
+            sm = rt.sampling
+            self.sp = sampling.Params(torch.ones(n, device=device), torch.ones(n, dtype=torch.long, device=device),
+                                      torch.ones(n, device=device), torch.ones(n, dtype=torch.bool, device=device))
+            self.rng = torch.zeros((n, depth * sampling.BLOCK_UNIFORMS + depth * BLOCK_WIDTH + 1), device=device)
+            self.laws = sm.laws                      # [MAX_DEPTH, cap, 16, V], shared by every round
+            self.law_rows = sm.laws.view(-1, sm.laws.shape[-1])
+            self.errors = sm.errors
+            self.count0 = torch.zeros(n, dtype=torch.long, device=device)
+            # The sampled verdict per level (the chain of a lane's proposals is built from these).
+            self.s_matched = torch.zeros((depth, n), dtype=torch.long, device=device)
+            self.s_extra = torch.zeros((depth, n), dtype=torch.long, device=device)
+            self.s_has_extra = torch.zeros((depth, n), dtype=torch.bool, device=device)
+            self.row_lane = ((torch.arange(n * depth * BLOCK_WIDTH, device=device) // BLOCK_WIDTH) % n)
+            # LOOPMAX_CHECK=1: the verification logits of every lane row and the row behind each emitted token.
+            self.check = os.environ.get("LOOPMAX_CHECK") == "1"
+            if self.check:
+                self.check_logits = torch.zeros((n * depth * BLOCK_WIDTH, sm.laws.shape[-1]), device=device)
+                self.check_rows = torch.zeros((n, depth * BLOCK_WIDTH + 1), dtype=torch.long, device=device)
         self.slab = Slab(rt, slab_rows, SLAB_SEQS) if slab_rows else None
         filler = self.slab.filler if self.slab else []
         max_width = max(slab_rows, BLOCK_WIDTH) if self.slab else None
@@ -187,13 +213,20 @@ class Round:
             self.extends[level], self.carried[level] = capture(rt, lambda: self._extend(level), pool)
             self.finishes[level] = capture(rt, lambda: self._finish(level), pool)
 
-    def load(self, anchors, rows, lengths, eos, limit, room):
+    def load(self, anchors, rows, lengths, eos, limit, room, params=None):
         self.anchors.copy_(anchors)
         self.rows.copy_(rows)
         self.visible.copy_(lengths)
         self.eos.copy_(eos)
         self.limit.copy_(limit)
         self.room.copy_(room)
+        if self.sampled:
+            temperature, top_k, top_p = params
+            self.sp.temperature.copy_(temperature)
+            self.sp.top_k.copy_(top_k)
+            self.sp.top_p.copy_(top_p)
+            torch.eq(top_k, 1, out=self.sp.greedy)
+            self.rng.uniform_()
 
     def _verdict(self, level, candidates, shallow, has):
         """Record the shallow stage's verdict on one level's blocks; `has` marks lanes that have one."""
@@ -214,6 +247,50 @@ class Round:
             self.gap[level].copy_(BLOCK_WIDTH - keep)
         self.gated[level].copy_((usable & (match >= MIN_MATCH)).sum())
 
+    def _verdict_sampled(self, level, candidates, d, shallow_logits, has):
+        """`_verdict` for sampling: greedy lanes keep the greedy verdict, sampled lanes the gate of runtime.sampling."""
+        n, rt = self.size, self.runtime
+        predictions = shallow_logits.argmax(-1)
+        packet = torch.empty((n, 3), dtype=torch.int32, device=rt.device)
+        _gate[(n,)](candidates, predictions, self.eos, packet, self.num_stops, num_warps=1)
+        g_match, g_anchor, g_stop = packet.unbind(1)
+        s = self.sp.law(shallow_logits, self.row_lane[:n * BLOCK_WIDTH]).view(n, BLOCK_WIDTH, -1)
+        count = (self.limit - 1).long() if level == 0 else self.count0 + BLOCK_WIDTH - 1
+        uniforms = self.rng[:, level * sampling.BLOCK_UNIFORMS:(level + 1) * sampling.BLOCK_UNIFORMS]
+        v = sampling.gate(candidates, d, s, count, self.eos.long(), uniforms, self.sp, self.errors)
+        greedy = self.sp.greedy
+        self.laws[level, :n].copy_(sampling.block_laws(d, s, v["shallow"]))
+        match = torch.where(greedy, g_match, v["matched"].int())
+        anchor = torch.where(greedy, g_anchor.long(), v["extra"])
+        stop = torch.where(greedy, g_stop != 0, v["stop"])
+        # A sampled lane extends only after its gate passed (PLAN_v2 B4).
+        usable = ~stop & (self.room > level + 1) & (greedy | v["passed"])
+        if has is not None:
+            usable = usable & has
+            match = torch.where(has, match, 0)
+        self.s_matched[level].copy_(v["matched"])
+        self.s_extra[level].copy_(v["extra"])
+        self.s_has_extra[level].copy_(v["has_extra"] & ~greedy & (True if has is None else has))
+        self.match[level].copy_(match)
+        self.anchor[level].copy_(anchor)
+        self.open[level].copy_(usable)
+        if level + 1 < self.depth:
+            keep = match + 1
+            self.cut[level].copy_((self.visible if level == 0 else self.cut[level - 1]) + keep)
+            self.gap[level].copy_(BLOCK_WIDTH - keep)
+        self.gated[level].copy_((usable & (match >= MIN_MATCH)).sum())
+
+    def _draft_sampled(self, level, anchors, pages, visible, committed):
+        logits = self.runtime.drafter.propose_blocks(anchors, pages, visible, committed, return_logits=True)
+        uniforms = self.rng[:, level * sampling.BLOCK_UNIFORMS:level * sampling.BLOCK_UNIFORMS + BLOCK_WIDTH - 1]
+        return sampling.draft(logits, self.sp, uniforms)
+
+    def _shallow_logits(self, batch, ids, carried, rows):
+        """Logits of the first `rows` rows in the 256-row groups `project_rows` uses (same BF16 head shapes)."""
+        rt = self.runtime
+        return torch.cat([rt.logits(batch, ids[lo:min(rows, lo + 256)], carried[lo:min(rows, lo + 256)])
+                          for lo in range(0, rows, 256)])
+
     # ---- front: the drafter and the shallow stage on every lane's first block (and the slab)
     def _front(self):
         rt, n, slab, first = self.runtime, self.size, self.slab, self.first
@@ -225,13 +302,23 @@ class Round:
         first.bind()
         ids = first.batch.input_ids
         with first.active():
-            candidates = rt.drafter.propose_blocks(self.anchors, first.pages[:n], self.visible, self.visible)
+            if self.sampled:
+                candidates, d = self._draft_sampled(0, self.anchors, first.pages[:n], self.visible, self.visible)
+                if self.depth == 1:
+                    # No gate: every candidate is a RAW proposal with its drafter law.
+                    self.laws[0, :n, :BLOCK_WIDTH - 1].copy_(d)
+            else:
+                candidates = rt.drafter.propose_blocks(self.anchors, first.pages[:n], self.visible, self.visible)
             block = ids[:rows16].view(n, BLOCK_WIDTH)
             block[:, 0].copy_(self.anchors)
             block[:, 1:].copy_(candidates)
             carried, _ = rt.forward_stage(first.batch, None, False)
             if self.depth > 1:
-                self._verdict(0, candidates, rt.project_rows(first.batch, ids[:rows16], carried[:rows16]), None)
+                if self.sampled:
+                    self._verdict_sampled(0, candidates, d, self._shallow_logits(first.batch, ids, carried, rows16),
+                                          None)
+                else:
+                    self._verdict(0, candidates, rt.project_rows(first.batch, ids[:rows16], carried[:rows16]), None)
         return ids, carried
 
     # ---- a further level: draft from each lane's shallow boundary, then the shallow stage on the new blocks
@@ -249,12 +336,20 @@ class Round:
         stage.bind()
         anchor = self.anchor[level - 1]
         with stage.active():
-            candidates = rt.drafter.propose_blocks(anchor, stage.pages, prefix, committed)
+            if self.sampled:
+                candidates, d = self._draft_sampled(level, anchor, stage.pages, prefix, committed)
+            else:
+                candidates = rt.drafter.propose_blocks(anchor, stage.pages, prefix, committed)
             block = stage.batch.input_ids.view(n, BLOCK_WIDTH)
             block[:, 0].copy_(anchor)
             block[:, 1:].copy_(candidates)
-            carried, shallow = rt.forward_stage(stage.batch, None, True)
-        self._verdict(level, candidates, shallow, ok)
+            carried, shallow = rt.forward_stage(stage.batch, None, not self.sampled)
+            if self.sampled:
+                logits = self._shallow_logits(stage.batch, stage.batch.input_ids, carried, n * BLOCK_WIDTH)
+        if self.sampled:
+            self._verdict_sampled(level, candidates, d, logits, ok)
+        else:
+            self._verdict(level, candidates, shallow, ok)
         return carried
 
     # ---- finish: the full stage over every block, the walk along each lane's chain
@@ -265,12 +360,20 @@ class Round:
         ids, carried = self.state
         with first.active():
             hidden, _ = rt.forward_stage(first.batch, carried, False)
-            predictions = rt.project_rows(first.batch, ids[:rows16], hidden[:rows16])
+            if self.sampled:
+                sampled, predictions = self._verify_sampled(first.batch, ids, hidden, (self.lane_ids * BLOCK_WIDTH)[None])
+            else:
+                predictions = rt.project_rows(first.batch, ids[:rows16], hidden[:rows16])
             out = verify_packed(ids[:rows16], predictions, first.batch.extend_start_loc[:n], self.limit,
                                 None, self.anchors, self.visible, BLOCK_WIDTH)
+            out = (*out, self.limit - 1)
+            tail = ()
+            if self.sampled:
+                out, info = self._select(out, sampled)
+                tail = (info,)
             if slab:
-                return (*out, self.limit - 1, slab.first_tokens(rt, first, hidden, n))
-        return (*out, self.limit - 1)
+                return (*out, slab.first_tokens(rt, first, hidden, n), *tail)
+        return (*out, *tail)
 
     def _finish(self, levels):
         """A round with `levels` further levels: the full stage on all of its blocks, then the walk."""
@@ -301,12 +404,82 @@ class Round:
         deep.bind()
         with deep.active():
             hidden, _ = rt.forward_stage(deep.batch, torch.cat(parts), False)
-            predictions = rt.project_rows(deep.batch, ids[:lane_rows], hidden[:lane_rows])
-            out = walk_chain(ids, predictions, torch.stack(starts), self.match, self.limit, self.visible, depth)
-            adopt_chain(rt.table, self.rows, self.visible, self.match, out[-1], depth)
+            starts = torch.stack(starts)
+            if self.sampled:
+                sampled, predictions = self._verify_sampled(deep.batch, ids, hidden, starts)
+            else:
+                predictions = rt.project_rows(deep.batch, ids[:lane_rows], hidden[:lane_rows])
+            out = walk_chain(ids, predictions, starts, self.match, self.limit, self.visible, depth)
+            used = out[-1]
+            out = out[:5]
+            tail = ()
+            if self.sampled:
+                out, info = self._select(out, sampled)
+                used = torch.where(self.sp.greedy, used, sampled["used"].to(used.dtype))
+                tail = (info,)
+            adopt_chain(rt.table, self.rows, self.visible, self.match, used, depth)
             if slab:
-                return (*out[:5], slab.first_tokens(rt, deep, hidden, blocks))
-        return out[:5]
+                return (*out, slab.first_tokens(rt, deep, hidden, blocks), *tail)
+        return (*out, *tail)
+
+    # ---- sampling: the chain of each sampled lane, verified by rejection sampling
+    def _verify_sampled(self, batch, ids, hidden, starts):
+        """Verify every lane's chain over the blocks of `starts` [depth, n]; greedy lanes' results are unused.
+
+        Returns the sampled lanes' (output, accepted, anchors, next lengths, proposals, blocks entered, accepted
+        proposals, whether the last emitted token is a terminal extra) and the argmax of every lane row.
+        """
+        rt, n = self.runtime, self.size
+        depth = starts.shape[0]
+        rows = n * depth * BLOCK_WIDTH
+        if self.depth == 1:
+            levels = [dict(matched=(self.limit - 1).long(), has_extra=torch.zeros_like(self.sp.greedy),
+                           extra=self.anchors)]
+        else:
+            levels = [dict(matched=self.s_matched[level], has_extra=self.s_has_extra[level], extra=self.s_extra[level])
+                      for level in range(depth)]
+        chain = sampling.round_chain(levels, starts, ids, self.laws.shape[1])
+        uniforms = self.rng[:, self.depth * sampling.BLOCK_UNIFORMS:]
+
+        def row_logits(lo, hi):
+            logits = rt.logits(batch, ids[lo:hi], hidden[lo:hi])
+            if self.check:
+                self.check_logits[lo:hi].copy_(logits)
+            return logits
+
+        out, emitted, count, predictions = sampling.verify(
+            chain, row_logits, rows, self.row_lane, self.sp, self.law_rows, uniforms, self.errors)
+        if self.check:
+            lanes = self.lane_ids
+            final = torch.where(count < chain.length, chain.rows[lanes, count.clamp(max=chain.rows.shape[1] - 1)],
+                                chain.bonus)
+            emitted_rows = torch.cat((chain.rows, chain.rows[:, :1]), 1)
+            slot = torch.arange(emitted_rows.shape[1], device=rt.device)[None, :]
+            emitted_rows = torch.where(slot == count[:, None], final[:, None], emitted_rows)
+            self.check_rows[:, :emitted_rows.shape[1]].copy_(emitted_rows)
+        width = depth * BLOCK_WIDTH
+        result = dict(
+            output=out[:, :width], accepted=emitted, anchors=out.gather(1, (emitted - 1)[:, None]).squeeze(1),
+            next_lengths=self.visible + emitted, proposals=chain.length,
+            used=sampling.round_blocks_entered(levels, starts, count), count=count,
+            final_draft=(chain.bonus < 0) & (count == chain.length))
+        return result, predictions
+
+    def _select(self, greedy, sampled):
+        """Per lane: the greedy path's results for greedy lanes, the sampled ones otherwise; and the accounting info
+        [n, 3]: accepted proposals, whether the last emitted token is one, proposals."""
+        g = self.sp.greedy
+        output, accepted, anchors, next_lengths, caps = greedy
+        output = torch.where(g[:, None], output, sampled["output"].to(output.dtype))
+        accepted_s = sampled["accepted"].to(accepted.dtype)
+        info = torch.stack((torch.where(g, accepted.long() - 1, sampled["count"]),
+                            (sampled["final_draft"] & ~g).long(),
+                            torch.where(g, caps.long(), sampled["proposals"])), 1)
+        accepted = torch.where(g, accepted, accepted_s)
+        anchors = torch.where(g, anchors, sampled["anchors"].to(anchors.dtype))
+        next_lengths = torch.where(g, next_lengths, sampled["next_lengths"].to(next_lengths.dtype))
+        caps = torch.where(g, caps, sampled["proposals"].to(caps.dtype))
+        return (output, accepted, anchors, next_lengths, caps), info
 
 
 class RoundCache:
@@ -320,9 +493,21 @@ class RoundCache:
         # A round fused with a prefill pads to one of two lane counts, so slabs multiply few graphs.
         self.fused_sizes = sorted({max(1, self.cap // 2), self.cap})
         self.check = os.environ.get("LOOPMAX_CHECK") == "1"
+        self.extend_any = os.environ.get("LOOPMAX_DEBUG_EXTEND_ANY") == "1"
+        if self.extend_any and not sampling.enabled():
+            raise ValueError("LOOPMAX_DEBUG_EXTEND_ANY=1 is a sampling test policy")
         self.graphs, self.prefills = {}, {}
         self.pool = torch.cuda.graph_pool_handle()
         self.counters = Counter()
+        if sampling.enabled():
+            # Shared by every round: the proposal laws of each level's blocks, the error flag, and pinned host
+            # slots for each round's accounting (copied with the result SGLang copies anyway).
+            vocab = rt.target.model.config.vocab_size
+            rt.sampling = types.SimpleNamespace(
+                laws=torch.zeros((self.depth, self.cap, BLOCK_WIDTH, vocab), dtype=torch.float32, device=rt.device),
+                errors=torch.zeros(1, dtype=torch.int32, device=rt.device))
+            self.host = [torch.zeros((self.cap, 4), dtype=torch.long, pin_memory=True) for _ in range(4)]
+            self.host_turn = 0
 
     def _size(self, lanes):
         return min(self.cap, next((size for size in LANES if size >= lanes), lanes))
@@ -333,15 +518,33 @@ class RoundCache:
     def _entry(self, size, slab, stop_width):
         key = size, slab, stop_width
         entry = self.graphs.get(key)
-        if entry is None and len(self.graphs) < 160 and self._free():
-            entry = self.graphs[key] = Round(self.runtime, self.depth, size, slab, stop_width, self.pool)
+        if entry is None:
+            if len(self.graphs) >= 160:
+                self.counters["round_graph_refused_limit"] += 1
+            elif not self._free():
+                self.counters["round_graph_refused_memory"] += 1
+            else:
+                entry = self.graphs[key] = Round(self.runtime, self.depth, size, slab, stop_width, self.pool)
         return entry
 
     def _prefill_entry(self, slab):
         entry = self.prefills.get(slab)
-        if entry is None and self._free():
-            entry = self.prefills[slab] = Prefill(self.runtime, slab, SLAB_SEQS, self.pool)
+        if entry is None:
+            if not self._free():
+                self.counters["prefill_graph_refused_memory"] += 1
+            else:
+                entry = self.prefills[slab] = Prefill(self.runtime, slab, SLAB_SEQS, self.pool)
         return entry
+
+    def publish(self, info):
+        """Copy a round's accounting [n, 3] and the error flag to a pinned host slot, without waiting."""
+        slot = self.host[self.host_turn]
+        self.host_turn = (self.host_turn + 1) % len(self.host)
+        n = info.shape[0]
+        slot[:n, :3].copy_(info, non_blocking=True)
+        slot[:1, 3].copy_(self.runtime.sampling.errors, non_blocking=True)
+        self.runtime.sampling.errors.zero_()  # ordered after the copy on this stream
+        return slot[:n]
 
     def prewarm(self):
         start = time.perf_counter()
@@ -353,6 +556,9 @@ class RoundCache:
             self._prefill_entry(slab)
         logger.info("Captured %d LoopMax round graphs and %d prefill graphs in %.1f s (up to %d blocks per round)",
                     len(self.graphs), len(self.prefills), time.perf_counter() - start, self.depth)
+        logger.info("loopmax_capture %s", json.dumps(dict(
+            sampling=self.runtime.sampling is not None, rounds=sorted(map(list, self.graphs)),
+            prefills=sorted(self.prefills), refused=dict(self.counters), free_bytes=torch.cuda.mem_get_info()[0])))
 
     def _layout(self, prompt):
         if any(prompt.prefix_lens):
@@ -372,7 +578,7 @@ class RoundCache:
         return entry.tokens[:len(prompt.extend_lens)].clone()
 
     @torch.inference_mode()
-    def run(self, batch, prefixes, remaining, stops, reserve, prompt=None):
+    def run(self, batch, prefixes, remaining, stops, reserve, prompt=None, params=None):
         """One round of the running requests, with the waiting `prompt` batch in its slab if given.
 
         Returns None when no round can run as it is (the caller falls back to the eager path),
@@ -411,7 +617,14 @@ class RoundCache:
         eos = rt._tensor([list(s) + [-1] * (stop_width - len(s)) for s in stops] + [[-1] * stop_width] * pad)
         budget = rt._tensor([[min(BLOCK_WIDTH, r) for r in remaining] + [BLOCK_WIDTH] * pad, depths + [1] * pad],
                             torch.int32)
-        entry.load(anchors, rows, lengths, eos, budget[0], budget[1])
+        sampled = rt.sampling is not None
+        if sampled:
+            # Per-lane (temperature, top_k, top_p); padding lanes are greedy.
+            values = rt._tensor([[p[0] for p in params] + [1.0] * pad, [p[2] for p in params] + [1.0] * pad],
+                                torch.float32)
+            top_k = rt._tensor([p[1] for p in params] + [1] * pad)
+        entry.load(anchors, rows, lengths, eos, budget[0], budget[1],
+                   (values[0], top_k, values[1]) if sampled else None)
         if layout:
             entry.slab.load(*layout[1:])
         entry.front.replay()
@@ -419,7 +632,9 @@ class RoundCache:
         for level in range(1, max(depths)):
             # One small readback per level: the round goes deeper when half of its lanes are at the gate.
             gated = int(entry.gated[level - 1])
-            if not gated or 2 * gated < n:
+            # LOOPMAX_DEBUG_EXTEND_ANY=1 (sampling tests only): extend whenever a lane is at the gate. Like the
+            # half-lanes rule, the decision depends on gate outcomes only, so the output law is unchanged.
+            if not gated or (2 * gated < n and not self.extend_any):
                 break
             entry.extends[level].replay()
             levels = level
@@ -430,13 +645,16 @@ class RoundCache:
         self.counters[f"rounds_{levels + 1}_blocks"] += 1
         dtype = batch.seq_lens.dtype
         result = ids, accepted.to(dtype), next_anchors, next_lengths.to(dtype), proposals, stats
+        if sampled:
+            # The host reads this with the result: per-lane accounting, the error flag.
+            result = (*result, self.publish(out[-1][:n]))
         if self.check:
-            self._shadow(batch, prefixes, ids, accepted, levels)
+            self._shadow(batch, prefixes, ids, accepted, levels, entry if sampled else None, params)
         if not layout:
             return result
         return result, out[5][:len(prompt.extend_lens)].clone()
 
-    def _shadow(self, batch, prefixes, ids, counts, levels):
+    def _shadow(self, batch, prefixes, ids, counts, levels, entry=None, params=None):
         """Development check (LOOPMAX_CHECK=1): recompute the committed windows in a plain packed EXTEND.
 
         Every committed token must be the target's greedy token for its row, and the K/V the round
@@ -451,11 +669,17 @@ class RoundCache:
         pool = rt.backend.token_to_kv_pool
         planes, slots = rt.target.model.check_planes, packed.out_cache_loc
         before = [tuple(t[slots].float() for t in pool.get_kv_buffer(plane)) for plane in planes]
+        # Sampling: the round's own K/V is put back afterwards, so later rounds test the engine's state (PLAN_v3 G).
+        saved = sampling.save_kv(pool, slots) if entry is not None else None
         with forward_context(ForwardContext(attn_backend=rt.backend), forward_batch=packed):
             rt.backend.init_forward_metadata(packed)
             carried, _ = rt.forward_stage(packed, None, False)
             final, predictions = rt.forward_stage(packed, carried, True)
         expected = torch.cat([ids[i, :lens[i]] for i in range(n)])
+        if entry is not None:
+            self._shadow_sampled(entry, params, packed, tokens, final, expected, lens)
+            greedy_rows = torch.cat([torch.full((lens[i],), params[i][1] == 1, device=rt.device) for i in range(n)])
+            predictions = torch.where(greedy_rows, predictions, expected)
         where = (predictions != expected).nonzero().flatten()
         if where.numel():
             # BF16 logits step by 1/16 near 16-32, so a recomputation may break a near tie the other way.
@@ -469,6 +693,8 @@ class RoundCache:
                 norm = old.flatten(1).norm(dim=1).clamp_min(1e-6)
                 drift.append((old - new[slots].float()).flatten(1).norm(dim=1) / norm)
         drift = torch.cat(drift)
+        if saved is not None:
+            sampling.restore_kv(pool, slots, saved)
         self.max_drift = max(getattr(self, "max_drift", 0.0), float(drift.max()))
         c["shadow_rounds"] += 1
         c["shadow_deep_rounds"] += int(levels > 0)
@@ -478,6 +704,40 @@ class RoundCache:
                         "kv_rel_err median=%.4f max=%.4f", c["shadow_rounds"], c["shadow_deep_rounds"],
                         c["shadow_tokens"], c["shadow_wrong_tokens"], c["shadow_wrong_beyond_tie"],
                         float(drift.median()), self.max_drift)
+
+
+def _shadow_sampled_rows(self, entry, params, packed, tokens, final, expected, lens):
+    """LOOPMAX_CHECK=1 with sampling: compare the round's verification logits with a plain recomputation on every
+    committed row of a sampled lane (PLAN_v3 Sec. G): max |logit difference|, sampler-support changes, and whether
+    each emitted token has positive probability under the recomputed law."""
+    rt, c = self.runtime, self.counters
+    n = len(lens)
+    shadow = rt.logits(packed, tokens, final).float()
+    rows = torch.cat([entry.check_rows[i, :lens[i]] for i in range(n)])
+    original = entry.check_logits[rows]
+    lane = torch.cat([torch.full((lens[i],), i, dtype=torch.long, device=rt.device) for i in range(n)])
+    sampled = torch.tensor([params[i][1] != 1 for i in range(n)], device=rt.device)[lane]
+    temperature = torch.tensor([p[0] for p in params], device=rt.device)[lane]
+    top_k = torch.tensor([p[1] for p in params], device=rt.device)[lane]
+    top_p = torch.tensor([p[2] for p in params], device=rt.device)[lane]
+    law_a = sampling.law(original, temperature, top_k, top_p)
+    law_b = sampling.law(shadow, temperature, top_k, top_p)
+    diff = (original - shadow).abs().amax(-1)
+    support = ((law_a > 0) != (law_b > 0)).sum(-1)
+    positive = law_b.gather(1, expected[:, None]).squeeze(1) > 0
+    m = sampled
+    c["shadow_sampled_rows"] += int(m.sum())
+    c["shadow_support_changes"] += int(support[m].sum())
+    c["shadow_rows_with_support_change"] += int((support[m] > 0).sum())
+    c["shadow_zero_probability_tokens"] += int((~positive[m]).sum())
+    self.max_logit_diff = max(getattr(self, "max_logit_diff", 0.0), float(diff[m].max()) if m.any() else 0.0)
+    if c["shadow_rounds"] % 50 == 0 or int((~positive[m]).sum()):
+        logger.info("loopmax_round_shadow_sampled rows=%d support_changes=%d rows_changed=%d zero_prob=%d "
+                    "max_logit_diff=%.4f", c["shadow_sampled_rows"], c["shadow_support_changes"],
+                    c["shadow_rows_with_support_change"], c["shadow_zero_probability_tokens"], self.max_logit_diff)
+
+
+RoundCache._shadow_sampled = _shadow_sampled_rows
 
 
 class SoloPrefill:

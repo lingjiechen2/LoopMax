@@ -1,0 +1,400 @@
+"""Temperature sampling for the LoopMax runtimes (opt-in: LOOPMAX_SAMPLING=1).
+
+The algorithm is the Transformers backend's (loopmax/inference/sampling.py): a block is drafted from the drafter's law d,
+gated and transformed against the shallow law s, and every lane's chain of blocks is verified against the target law p
+by rejection sampling. Three things differ, none of which changes the output law:
+
+* every random number is read from a uniform buffer that the caller fills outside CUDA graphs, so no captured graph
+  (in particular the conditional WHILE window of the single-request worker) draws random numbers itself;
+* a block that passed its gate always proposes its correction (or bonus) `extra`. When no block follows, `extra` is a
+  terminal proposal: verified with the deep row that predicts it and, if accepted, emitted as the pending anchor with no
+  bonus after it, so its own row state is never used;
+* greedy lanes (top_k == 1 after SGLang's normalisation) keep LoopMax's greedy control flow; callers select per lane.
+
+Laws reproduce SGLang's autoregressive sampler: logits / T, SGLang's sampler softmax, and the joint top-k/top-p support of
+its FlashInfer backend (both filters applied to the original probabilities, supports intersected, renormalised).
+
+Everything here is plain PyTorch on fixed shapes without host synchronisation, so it runs inside captured graphs.
+Errors (a proposal without proposal mass, a draw without mass) set bits of an int32 device flag the host reads with the
+result it copies anyway.
+"""
+
+import os
+
+import torch
+
+from . import MIN_MATCH
+
+CANDIDATES = 15
+BLOCK = CANDIDATES + 1
+# Uniforms of one block: candidates, gate, suffix, extra (index 31 unused).
+U_CAND = 0
+U_GATE = CANDIDATES
+U_SUF = U_GATE + MIN_MATCH
+U_EXTRA = U_SUF + CANDIDATES - MIN_MATCH
+BLOCK_UNIFORMS = 32
+assert U_EXTRA < BLOCK_UNIFORMS
+
+# Error bits.
+E_RESIDUAL = 1    # a gate correction without residual mass
+E_DRAW = 2        # a draw without mass, or a drawn entry without weight
+E_PROPOSAL = 4    # a proposal with zero proposal probability
+E_CURSOR = 8      # the solo window ran out of uniform rows
+
+
+def enabled():
+    return os.environ.get("LOOPMAX_SAMPLING", "0") == "1"
+
+
+# ---- laws and draws -------------------------------------------------------------------------------------------------
+
+_OPS = None
+
+
+def use_reference_ops():
+    """Exact PyTorch versions of SGLang's softmax and FlashInfer's filters (CPU tests, small vocabularies)."""
+    global _OPS
+    _OPS = (lambda x: torch.softmax(x, dim=-1), reference_top_k_renorm, reference_top_p_renorm)
+
+
+def _ops():
+    global _OPS
+    if _OPS is None:
+        from sglang.kernels.ops.sampling import softmax
+        from sglang.srt.layers.sampler import top_k_renorm_prob, top_p_renorm_prob
+
+        _OPS = (softmax, top_k_renorm_prob, top_p_renorm_prob)
+    return _OPS
+
+
+def _strictly_greater(probs):
+    """Per entry: count and mass of the entries of its row that are strictly more probable. O(V^2), tests only."""
+    greater = probs[..., None, :] > probs[..., :, None]
+    return greater.sum(-1), (greater * probs[..., None, :]).sum(-1)
+
+
+def reference_top_k_renorm(probs, top_k):
+    count, _ = _strictly_greater(probs)
+    kept = torch.where(count < top_k[:, None], probs, 0)
+    return kept / kept.sum(-1, keepdim=True)
+
+
+def reference_top_p_renorm(probs, top_p):
+    _, mass = _strictly_greater(probs)
+    kept = torch.where(mass < top_p[:, None], probs, 0)
+    return kept / kept.sum(-1, keepdim=True)
+
+
+def law(logits, temperature, top_k, top_p):
+    """Sampler probabilities (fp32) of rows `logits` [m, V] with per-row parameters [m].
+
+    `top_k` >= V and `top_p` == 1 disable a filter (both are still executed). Greedy rows get a valid but unused law.
+    """
+    softmax, top_k_renorm, top_p_renorm = _ops()
+    probs = softmax(logits.float() / temperature[:, None])
+    vocab = probs.shape[-1]
+    by_k = top_k_renorm(probs, top_k.clamp(max=vocab).to(torch.int32))
+    by_p = top_p_renorm(probs, top_p.float())
+    joint = torch.where((by_k > 0) & (by_p > 0), probs, 0)
+    return joint / joint.sum(-1, keepdim=True)
+
+
+def flag(errors, bad, bit):
+    errors.bitwise_or_(bad.any().to(torch.int32).reshape(1) * bit)
+
+
+def draw(weights, uniforms, errors=None, active=None):
+    """One categorical draw per row of nonnegative `weights` [m, V] (need not be normalised), by inverse CDF.
+
+    `uniforms` [m] lie in [0, 1). The threshold stays strictly below the row's own final cumulative sum, so the first
+    entry whose cumulative sum exceeds it exists and has positive weight (a zero weight leaves the sum unchanged).
+    With `errors`, bit E_DRAW is set if an `active` row (default: all) has no finite positive mass or the drawn entry
+    has no weight.
+    """
+    cdf = weights.float().cumsum(-1)
+    total = cdf[:, -1:]
+    threshold = torch.minimum(uniforms[:, None].float() * total, torch.nextafter(total, torch.zeros_like(total)))
+    index = torch.searchsorted(cdf, threshold, right=True).clamp(max=weights.shape[-1] - 1)
+    if errors is not None:
+        ok = (total.squeeze(-1) > 0) & torch.isfinite(total.squeeze(-1))
+        ok = ok & (weights.gather(-1, index) > 0).squeeze(-1)
+        if active is not None:
+            ok = ok | ~active
+        flag(errors, ~ok, E_DRAW)
+    return index.squeeze(-1)
+
+
+def is_stop(tokens, stops):
+    """tokens [n, k] against per-lane stop IDs stops [n, s] (-1 pads) -> bool [n, k]."""
+    return (tokens[:, :, None] == stops[:, None, :]).any(-1)
+
+
+class Params:
+    """Per-lane sampling parameters [n]. `greedy` lanes follow the greedy control flow."""
+
+    def __init__(self, temperature, top_k, top_p, greedy):
+        self.temperature, self.top_k, self.top_p, self.greedy = temperature, top_k, top_p, greedy
+
+    def law(self, logits, owner):
+        """Laws of rows `logits` owned by lanes `owner`."""
+        return law(logits, self.temperature[owner], self.top_k[owner], self.top_p[owner])
+
+
+def lane_rows(n, rows_per_lane, device):
+    return torch.arange(n, device=device).repeat_interleave(rows_per_lane)
+
+
+# ---- one block per lane -------------------------------------------------------------------------------------------
+
+def draft(logits, params, uniforms):
+    """Candidates and their laws from the drafter's logits [n, c, V]; greedy lanes take the argmax.
+
+    uniforms [n, c]. Returns (candidates [n, c], d [n, c, V]).
+    """
+    n, c, vocab = logits.shape
+    flat = logits.reshape(n * c, vocab)
+    d = params.law(flat, lane_rows(n, c, logits.device))
+    sampled = draw(d, uniforms.reshape(-1)).view(n, c)
+    greedy = flat.argmax(-1).view(n, c)
+    return torch.where(params.greedy[:, None], greedy, sampled), d.view(n, c, vocab)
+
+
+def gate(candidates, d, s, count, stops, uniforms, params, errors):
+    """The sampled gate of one block per lane (PLAN_v2 Sec. 1.1, PLAN_v3 Sec. D).
+
+    candidates [n, 15]; d [n, 15, V]; s [n, 16, V] shallow laws (row j: law of block row j + 1, row 15 the bonus);
+    count [n] valid candidates; stops [n, s]; uniforms [n, 32] in the U_* layout.
+
+    Returns per-lane tensors:
+      passed    the gate passed (the suffix was transformed)
+      matched   candidates kept before `extra` when it is proposed; otherwise the number of proposals (RAW: count)
+      has_extra the block proposes `extra` after `matched` candidates
+      extra     that token (0 where has_extra is false)
+      stop      the block must not be extended
+      shallow   [n, 15] bool: candidate rows whose law is s
+    Greedy lanes get values that are never used (callers select the greedy verdict).
+    """
+    n = candidates.shape[0]
+    device = candidates.device
+    j = torch.arange(CANDIDATES, device=device)
+    lanes = torch.arange(n, device=device)
+    sampled = ~params.greedy
+    valid = j < count[:, None]
+    idx = candidates[..., None]
+    d_c = d.gather(2, idx).squeeze(-1)
+    s_c = s[:, :CANDIDATES].gather(2, idx).squeeze(-1)
+    flag(errors, sampled[:, None] & valid & ~(d_c > 0), E_PROPOSAL)
+    ratio = s_c / d_c
+    stop_c = is_stop(candidates, stops) & valid
+    gate_u = uniforms[:, U_GATE:U_GATE + MIN_MATCH]
+    passed = ((count > MIN_MATCH) & ~stop_c[:, :MIN_MATCH].any(1)
+              & (gate_u < ratio[:, :MIN_MATCH]).all(1))
+    keep = uniforms[:, U_SUF:U_SUF + CANDIDATES - MIN_MATCH] < ratio[:, MIN_MATCH:]
+    live = valid[:, MIN_MATCH:]
+    rejected = live & ~keep
+    stopped = live & keep & stop_c[:, MIN_MATCH:]
+    event = rejected | stopped
+    has_event = event.any(1)
+    first = event.int().argmax(1)
+    e = MIN_MATCH + first
+    is_rejection = has_event & rejected[lanes, first]
+    full = count == CANDIDATES
+    has_extra = passed & (is_rejection | (~has_event & full))
+    matched = torch.where(is_rejection, e, torch.where(has_event, e + 1, count))
+    matched = torch.where(passed, matched, count)
+    at = e.clamp(max=CANDIDATES - 1)
+    residual = (s[lanes, at] - d[lanes, at]).clamp_min(0)
+    weights = torch.where(is_rejection[:, None], residual, s[:, CANDIDATES])
+    use = has_extra & sampled
+    flag(errors, use & is_rejection & ~(residual.sum(-1) > 0), E_RESIDUAL)
+    extra = torch.where(use, draw(torch.where(use[:, None], weights, 1.0), uniforms[:, U_EXTRA], errors, use), 0)
+    extra_stop = is_stop(extra[:, None], stops)[:, 0]
+    stop = ~has_extra | extra_stop
+    shallow = passed[:, None] & (j >= MIN_MATCH) & ((j < matched[:, None])
+                                                    | (has_extra[:, None] & (j == matched[:, None])))
+    return dict(passed=passed, matched=matched, has_extra=has_extra, extra=extra, stop=stop, shallow=shallow)
+
+
+def block_laws(d, s, shallow):
+    """Law rows of one block [n, 16, V]: row r is the law of block row r + 1 (row 15: the bonus law s_15)."""
+    rows = torch.where(shallow[..., None], s[:, :CANDIDATES], d)
+    return torch.cat((rows, s[:, CANDIDATES:]), dim=1)
+
+
+def greedy_gate(candidates, predictions, stops):
+    """The greedy verdict of rounds._gate: (matched drafts, the shallow token after them, whether it stops)."""
+    n = candidates.shape[0]
+    i = torch.arange(BLOCK, device=candidates.device)
+    cand = torch.cat((candidates, candidates.new_full((n, 1), -1)), 1)
+    stopped = is_stop(predictions, stops)
+    match = (i < CANDIDATES) & (cand == predictions)
+    first = torch.where(stopped | ~match, i, BLOCK).min(1).values
+    lanes = torch.arange(n, device=candidates.device)
+    at = first.clamp(max=CANDIDATES)
+    hit = match[lanes, at] & (first < BLOCK)
+    return (first + hit.int()).int(), predictions[lanes, at], (stopped[lanes, at] & (first < BLOCK)).int()
+
+
+# ---- verification of each lane's proposal chain ---------------------------------------------------------------------
+
+class Chain:
+    """Each lane's proposals in verification order.
+
+    tokens [n, L]  proposal IDs (0 past `length`)
+    length [n]     proposals per lane
+    rows   [n, L]  packed row of the full-depth stage that predicts each proposal (increasing along a lane)
+    laws   [n, L]  row of the flattened law buffer holding each proposal's law
+    bonus  [n]     packed row predicting the token after the last proposal, or -1 (a terminal `extra`)
+    """
+
+    def __init__(self, tokens, length, rows, laws, bonus):
+        self.tokens, self.length, self.rows, self.laws, self.bonus = tokens, length, rows, laws, bonus
+
+
+def verify(chain, row_logits, total_rows, row_lane, params, law_rows, uniforms, errors, chunk=256):
+    """Rejection sampling along every lane's chain (PLAN_v2 Sec. 1.3).
+
+    row_logits(lo, hi) -> logits [hi - lo, V] of packed rows lo..hi-1; row_lane [total_rows] the lane owning each row
+    (any lane for rows no proposal uses); law_rows [*, V] the flattened law buffer; uniforms [n, >= L + 1] (one
+    acceptance uniform per proposal slot, then the final draw at column L). The residual and the bonus use the very
+    probability rows the acceptance tests read.
+
+    Returns (emitted tokens [n, L + 1], emitted count [n], accepted proposals [n], predictions [total_rows]): the
+    argmax of every row, for the caller's greedy walk.
+    """
+    tokens, length, rows = chain.tokens, chain.length, chain.rows
+    n, width = tokens.shape
+    device = tokens.device
+    greedy = params.greedy
+    vocab = law_rows.shape[-1]
+    pos = torch.arange(width, device=device)
+    live = pos < length[:, None]
+    lanes = torch.arange(n, device=device)
+    safe_tokens = tokens.clamp(min=0)
+    proposal_law = law_rows[chain.laws.clamp(min=0)].gather(-1, safe_tokens[..., None]).squeeze(-1)
+    flag(errors, live & ~greedy[:, None] & ~(proposal_law > 0), E_PROPOSAL)
+    accepted = torch.zeros((n, width), dtype=torch.bool, device=device)
+    alive = torch.ones(n, dtype=torch.bool, device=device)
+    final_p = torch.zeros((n, vocab), dtype=torch.float32, device=device)
+    final_argmax = torch.zeros(n, dtype=torch.long, device=device)
+    predictions = []
+    for lo in range(0, total_rows, chunk):
+        hi = min(total_rows, lo + chunk)
+        logits = row_logits(lo, hi)
+        probs = params.law(logits, row_lane[lo:hi])
+        argmax = logits.argmax(-1)
+        predictions.append(argmax)
+        local = (rows - lo).clamp(0, hi - lo - 1)
+        inside = live & (rows >= lo) & (rows < hi)
+        p_x = probs[local, safe_tokens]
+        test = torch.where(greedy[:, None], tokens == argmax[local], uniforms[:, :width] * proposal_law < p_x)
+        accepted = torch.where(inside, test, accepted)
+        rejected = inside & ~test
+        has = rejected.any(1) & alive
+        first = rejected.int().argmax(1)
+        at = local[lanes, first]
+        final_p = torch.where(has[:, None], probs[at], final_p)
+        final_argmax = torch.where(has, argmax[at], final_argmax)
+        # A lane's bonus row, unless a rejection came first (rows increase along a lane).
+        here = alive & ~has & (chain.bonus >= lo) & (chain.bonus < hi)
+        b = (chain.bonus - lo).clamp(0, hi - lo - 1)
+        final_p = torch.where(here[:, None], probs[b], final_p)
+        final_argmax = torch.where(here, argmax[b], final_argmax)
+        alive = alive & ~has
+    ok = accepted | ~live
+    count = torch.where(ok.all(1), length, (~ok).int().argmax(1))
+    rejected_somewhere = count < length
+    terminal = (chain.bonus < 0) & ~rejected_somewhere
+    law_at = law_rows[chain.laws[lanes, count.clamp(max=width - 1)].clamp(min=0)]
+    weights = torch.where(rejected_somewhere[:, None], (final_p - law_at).clamp_min(0), final_p)
+    need = ~greedy & ~terminal
+    sampled = draw(torch.where(need[:, None], weights, 1.0), uniforms[:, width], errors, need)
+    final = torch.where(greedy, final_argmax, sampled)
+    emitted = torch.where(terminal, length, count + 1)
+    out = torch.cat((tokens, tokens.new_zeros((n, 1))), 1)
+    slot = torch.arange(width + 1, device=device)[None, :]
+    out = torch.where(slot < count[:, None], out, 0)
+    out = torch.where((slot == count[:, None]) & ~terminal[:, None], final[:, None], out)
+    return out, emitted, count, torch.cat(predictions)
+
+
+# ---- the chains of the two runtimes ---------------------------------------------------------------------------------
+
+def round_chain(levels, starts, ids, cap):
+    """Each lane's proposals over the blocks of one round.
+
+    levels: one dict per executed level with the per-lane sampled verdict `matched`, `has_extra`, `extra` (RAW blocks:
+    matched = count, has_extra False). starts [depth, n]: packed row of each lane's block per level, -1 where it has
+    none. ids: the deep stage's input IDs. The law of (level l, lane i, block row r + 1) is law row (l * cap + i) * 16 + r.
+    """
+    depth = len(levels)
+    n = starts.shape[1]
+    device = starts.device
+    width = depth * BLOCK
+    j = torch.arange(BLOCK, device=device)
+    lanes = torch.arange(n, device=device)
+    exists = starts >= 0
+    last = exists.int().sum(0) - 1
+    tokens = torch.zeros((n, width), dtype=torch.long, device=device)
+    rows = torch.zeros((n, width), dtype=torch.long, device=device)
+    law_index = torch.zeros((n, width), dtype=torch.long, device=device)
+    bonus = torch.full((n,), -1, dtype=torch.long, device=device)
+    offset = torch.zeros(n, dtype=torch.long, device=device)
+    for level, v in enumerate(levels):
+        here = exists[level]
+        start = starts[level].clamp(min=0).long()
+        matched = v["matched"].long()
+        # The extra is proposed when a block follows (it is that block's anchor) or as the chain's terminal proposal.
+        with_extra = v["has_extra"] & here
+        k = torch.where(here, torch.where(with_extra, matched + 1, matched), 0)
+        cand = ids[(start[:, None] + 1 + j[None, :]).clamp(max=ids.numel() - 1)]
+        tok = torch.where(with_extra[:, None] & (j[None, :] == matched[:, None]), v["extra"].long()[:, None], cand)
+        mine = j[None, :] < k[:, None]
+        column = (offset[:, None] + j[None, :]).clamp(max=width - 1)
+        tokens.scatter_(1, column, torch.where(mine, tok, tokens.gather(1, column)))
+        rows.scatter_(1, column, torch.where(mine, start[:, None] + j[None, :], rows.gather(1, column)))
+        index = (level * cap + lanes[:, None]) * BLOCK + j[None, :]
+        law_index.scatter_(1, column, torch.where(mine, index, law_index.gather(1, column)))
+        bonus = torch.where(here & (last == level) & ~with_extra, start + k, bonus)
+        offset = offset + k
+    return Chain(tokens, offset, rows, law_index, bonus)
+
+
+def round_blocks_entered(levels, starts, accepted):
+    """Blocks the verifier entered per lane: block l + 1 counts once block l's extra (its anchor) was accepted."""
+    n = starts.shape[1]
+    exists = starts >= 0
+    used = torch.ones(n, dtype=torch.int32, device=starts.device)
+    offset = torch.zeros(n, dtype=torch.long, device=starts.device)
+    for level in range(len(levels) - 1):
+        offset = offset + levels[level]["matched"].long() + 1
+        used = used + (exists[level + 1] & (accepted >= offset)).int()
+    return used
+
+
+def solo_chain(ids, width, end, terminal, extra):
+    """The single request's proposals: window rows 1..end, the last one replaced by `extra` when terminal.
+
+    ids: staged window IDs; width: rows of the full-depth stage (a Python int); end, terminal, extra: one-element device
+    tensors written by the window's last block. Window row r's law is law row r; deep row r predicts window row r + 1.
+    """
+    device = ids.device
+    span = width - 1
+    r = torch.arange(span, device=device)
+    length = end.long().clamp(max=span)
+    tokens = ids[1:width][None, :].long()
+    tokens = torch.where((r[None, :] == length[:, None] - 1) & (terminal[:, None] != 0), extra.long()[:, None], tokens)
+    tokens = torch.where(r[None, :] < length[:, None], tokens, 0)
+    bonus = torch.where(terminal != 0, torch.full_like(length, -1), length)
+    return Chain(tokens, length, r[None, :], 1 + r[None, :], bonus)
+
+
+def save_kv(pool, slots):
+    """Copies of every layer's K/V at `slots` (debug checks that must not change the engine's state)."""
+    return [(k[slots].clone(), v[slots].clone()) for k, v in zip(pool.k_buffer, pool.v_buffer)]
+
+
+def restore_kv(pool, slots, saved):
+    for (k, v), (k0, v0) in zip(zip(pool.k_buffer, pool.v_buffer), saved):
+        k[slots] = k0
+        v[slots] = v0

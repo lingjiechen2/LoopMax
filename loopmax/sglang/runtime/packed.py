@@ -18,7 +18,7 @@ from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode, Forw
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-from . import BLOCK_WIDTH
+from . import BLOCK_WIDTH, sampling
 
 
 @triton.jit
@@ -158,6 +158,7 @@ class PackedRuntime:
         self.table = target.runner.req_to_token_pool.req_to_token
         self.backend = target.runner.attn_backend
         self.context = target.context_limit
+        self.sampling = None  # set by RoundCache with LOOPMAX_SAMPLING=1
 
     def _tensor(self, values, dtype=torch.long):
         return torch.tensor(values, dtype=dtype, pin_memory=True).to(self.device, non_blocking=True)
@@ -214,6 +215,9 @@ class PackedRuntime:
         with forward_context(ForwardContext(attn_backend=self.backend), forward_batch=packed):
             self.backend.init_forward_metadata(packed)
             logits = self.target.model.forward(packed.input_ids, packed.positions, packed).next_token_logits
+        if sampling.enabled():
+            # Sampling: each prompt's last-row logits; the worker draws the first tokens.
+            return logits.float()
         return logits.argmax(-1).reshape(-1)
 
     @torch.inference_mode()
@@ -258,3 +262,75 @@ class PackedRuntime:
             proposals[i] = width - 1
             stats[i].update(verification_rounds=1, verify_rows=width, blocks=1, eager_rounds=1)
         return output, accepted, next_anchors, next_lengths, proposals, stats
+
+    @torch.inference_mode()
+    def decode_sampled(self, batch, prefixes, remaining, reserve, params):
+        """`decode` with sampling: one RAW block per request (d-law candidates, rejection-sampled at full depth).
+
+        `params` lists each request's normalised (temperature, top_k, top_p). Returns decode's results and the
+        accounting [requests, 3] (accepted proposals, last emitted token is a proposal (never), proposals).
+        """
+        count = len(prefixes)
+        anchors = batch.spec_info.bonus_tokens.reshape(count).long()
+        live = [i for i in range(count) if remaining[i] > 0]
+        stats = [Counter() for _ in range(count)]
+        proposals = [0] * count
+        info = torch.zeros((count, 3), dtype=torch.long, device=self.device)
+        if not live:
+            return anchors[:, None], torch.ones_like(batch.seq_lens), anchors, batch.seq_lens, proposals, stats, info
+        widths = [min(BLOCK_WIDTH, remaining[i]) if prefixes[i] + BLOCK_WIDTH <= self.context else 1 for i in live]
+        visible = [prefixes[i] for i in live]
+        reserve(live, [p + w for p, w in zip(visible, widths, strict=True)])
+        lanes = len(live)
+        index_live = self._tensor(live)
+        rows = batch.req_pool_indices[index_live]
+        values = self._tensor([[params[i][0] for i in live], [params[i][2] for i in live]], torch.float32)
+        top_k = self._tensor([params[i][1] for i in live])
+        sp = sampling.Params(values[0], top_k, values[1], top_k == 1)
+        vocab = self.target.model.config.vocab_size
+        uniforms = torch.rand((lanes, 2 * BLOCK_WIDTH + 1), device=self.device)
+        laws = torch.zeros((lanes, BLOCK_WIDTH, vocab), dtype=torch.float32, device=self.device)
+        tokens = anchors.new_zeros((lanes, BLOCK_WIDTH))
+        tokens[:, 0] = anchors[index_live]
+        drafting = [j for j, width in enumerate(widths) if width > 1]
+        if drafting:
+            index = self._tensor(drafting)
+            lengths = self._tensor([visible[j] for j in drafting], torch.int32)
+            slots = self.table[rows[index], :max(visible[j] for j in drafting)]
+            logits = self.drafter.propose_blocks(tokens[index, 0], slots, lengths, lengths, return_logits=True)
+            sub = sampling.Params(sp.temperature[index], sp.top_k[index], sp.top_p[index], sp.greedy[index])
+            candidates, d = sampling.draft(logits, sub, uniforms[index, :BLOCK_WIDTH - 1])
+            tokens[index, 1:] = candidates
+            laws[index, :BLOCK_WIDTH - 1] = d
+        ids = torch.cat([tokens[j, :width] for j, width in enumerate(widths)])
+        packed = self._batch(ids, rows, visible, widths)
+        with forward_context(ForwardContext(attn_backend=self.backend), forward_batch=packed):
+            self.backend.init_forward_metadata(packed)
+            carried, _ = self.forward_stage(packed, None, False)
+            final, _ = self.forward_stage(packed, carried, False)
+            starts = self._tensor([0, *accumulate(widths[:-1])])
+            r = torch.arange(BLOCK_WIDTH - 1, device=self.device)
+            length = self._tensor(widths) - 1
+            mine = r[None, :] < length[:, None]
+            chain = sampling.Chain(torch.where(mine, tokens[:, 1:], 0), length, starts[:, None] + r[None, :],
+                                   torch.arange(lanes, device=self.device)[:, None] * BLOCK_WIDTH + r[None, :],
+                                   starts + length)
+            rank = torch.repeat_interleave(torch.arange(lanes, device=self.device), self._tensor(widths),
+                                           output_size=ids.numel())
+            errors = self.sampling.errors
+            out, emitted, accepted, _ = sampling.verify(
+                chain, lambda lo, hi: self.logits(packed, ids[lo:hi], final[lo:hi]), ids.numel(), rank, sp,
+                laws.view(-1, vocab), uniforms[:, BLOCK_WIDTH - 1:], errors)
+        output = anchors.new_zeros((count, BLOCK_WIDTH))
+        output[:, 0] = anchors
+        output[index_live] = out
+        counts = torch.ones_like(batch.seq_lens)
+        counts[index_live] = emitted.to(counts.dtype)
+        next_anchors = anchors.clone()
+        next_anchors[index_live] = out.gather(1, (emitted - 1)[:, None]).squeeze(1)
+        info[index_live, 0] = accepted
+        info[index_live, 2] = length
+        for i, width in zip(live, widths, strict=True):
+            proposals[i] = width - 1
+            stats[i].update(verification_rounds=1, verify_rows=width, blocks=1, eager_rounds=1)
+        return output, counts, next_anchors, batch.seq_lens + counts, proposals, stats, info

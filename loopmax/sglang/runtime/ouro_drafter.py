@@ -105,7 +105,7 @@ class OuroDrafter(Drafter):
                 v.reshape(*shape, attention.num_kv_heads, dim))
 
     @torch.inference_mode()
-    def propose_blocks(self, anchors, slots, visible, committed, *, proposal_count=None):
+    def propose_blocks(self, anchors, slots, visible, committed, *, proposal_count=None, return_logits=False):
         batch, width = anchors.numel(), self.block_size
         model = self.model
         if slots.stride(1) != 1:
@@ -127,6 +127,8 @@ class OuroDrafter(Drafter):
         count = width - 1 if proposal_count is None else proposal_count
         rows = normalized.view(batch, width, -1)[:, 1:1 + count].reshape(batch * count, -1)
         head = model.post_executor.lm_head.weight[:model.config.vocab_size]
+        if return_logits:
+            return F.linear(rows, head).view(batch, count, -1)
         return F.linear(rows, head).argmax(dim=-1).view(batch, count)
 
     def _forward(self, count):
